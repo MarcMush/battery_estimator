@@ -25,7 +25,7 @@ A generic Home Assistant custom integration that corrects a coarse, load-depende
    - tracking mode sensor
    - live tracking binary sensor
    - signal strength sensor
-6. Keep **Import the last 30 days from Recorder** enabled to learn calibration and rates immediately. This uses the public `recorder.get_history` action. If Recorder is unavailable, the integration still works and learns from live data.
+6. Keep **Import recent Recorder history** enabled to learn calibration and rates immediately. The import uses up to the last 30 days, limited by your Recorder retention. Home Assistant keeps 10 days by default; set `purge_keep_days` to 30 (and restart Home Assistant) if you want a full 30-day import. This uses the public `recorder.get_history` action. If Recorder is unavailable or has less history, the integration still works and learns from the available data.
 
 ## Result
 

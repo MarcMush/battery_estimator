@@ -17,7 +17,7 @@
           "tracking_mode_entity": "Tracking mode sensor (optional)",
           "live_tracking_entity": "Live tracking binary sensor (optional)",
           "signal_entity": "Signal strength sensor (optional)",
-          "import_history": "Import the last 30 days from Recorder to learn calibration and rates"
+          "import_history": "Import recent Recorder history (up to 30 days, limited by your Recorder retention) to learn calibration and rates"
         }
       }
     },

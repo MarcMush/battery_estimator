@@ -62,6 +62,7 @@ class FakeServices:
     def __init__(self) -> None:
         self.has_history = False
         self.history_response: dict = {}
+        self.calls: list[dict] = []
 
     def has_service(self, domain: str, service: str) -> bool:
         return self.has_history and domain == "recorder" and service == "get_history"
@@ -69,6 +70,7 @@ class FakeServices:
     async def async_call(self, domain, service, data, blocking=False, return_response=False):
         assert domain == "recorder" and service == "get_history"
         assert blocking and return_response
+        self.calls.append(dict(data))
         return self.history_response
 
 
@@ -77,6 +79,7 @@ class FakeHass:
         self.states = FakeStates()
         self.services = FakeServices()
         self.data: dict = {}
+        self.recorder_instance = types.SimpleNamespace(keep_days=30)
         self.state_listeners: list = []
         self.tick_listeners: list = []
 
@@ -113,8 +116,20 @@ class FakeStore:
         self.saved[self.key] = json.loads(json.dumps(data_func(), default=str))
 
 
+def _install_recorder_stub() -> None:
+    module = sys.modules.get("homeassistant.helpers.recorder")
+    if module is None:
+        module = _install_module("homeassistant.helpers.recorder")
+        import homeassistant.helpers as helpers  # noqa: PLC0415
+
+        helpers.recorder = module
+    if not hasattr(module, "get_instance"):
+        module.get_instance = lambda hass: hass.recorder_instance
+
+
 def _install_stubs() -> None:
     if "homeassistant" in sys.modules:
+        _install_recorder_stub()
         return
     _install_module("homeassistant")
     sys.modules["homeassistant"].__path__ = []
@@ -154,6 +169,7 @@ def _install_stubs() -> None:
         async_track_time_interval=track_interval,
     )
     _install_module("homeassistant.helpers.storage", Store=FakeStore)
+    _install_recorder_stub()
 
 
 _install_stubs()
@@ -351,6 +367,7 @@ class ControllerTests(unittest.TestCase):
         hass.states.set(MODE, "None")
         hass.states.set(SIGNAL, "20")
         hass.services.has_history = True
+        hass.recorder_instance.keep_days = 10
 
         def iso(delta_hours: float) -> str:
             return (NOW + timedelta(hours=delta_hours)).isoformat()
@@ -376,6 +393,43 @@ class ControllerTests(unittest.TestCase):
         self.assertAlmostEqual(controller.percent, 48.0, places=6)
         self.assertEqual(est.load, 0.0)  # current state after import
         self.assertIsNotNone(controller.last_anchor)
+        # Default Home Assistant retention: only two 5-day windows are queried.
+        self.assertEqual(len(hass.services.calls), 2)
+        self.assertEqual(
+            hass.services.calls[0]["start_time"],
+            (NOW - timedelta(days=10)).isoformat(),
+        )
+
+    def test_history_import_uses_recorder_retention(self) -> None:
+        for keep_days, expected_calls in ((10, 2), (30, 6), (60, 6)):
+            with self.subTest(keep_days=keep_days):
+                hass = make_hass()
+                hass.services.has_history = True
+                hass.recorder_instance.keep_days = keep_days
+                controller = BatteryEstimatorController(
+                    hass, make_entry(import_history=True)
+                )
+                asyncio.run(controller.async_setup())
+                self.assertEqual(len(hass.services.calls), expected_calls)
+                self.assertEqual(
+                    hass.services.calls[0]["start_time"],
+                    (NOW - timedelta(days=min(30, keep_days))).isoformat(),
+                )
+                self.assertEqual(
+                    hass.services.calls[-1]["end_time"], NOW.isoformat()
+                )
+
+    def test_history_import_falls_back_to_30_days_without_retention(self) -> None:
+        hass = make_hass()
+        hass.services.has_history = True
+        del hass.recorder_instance
+        controller = BatteryEstimatorController(hass, make_entry(import_history=True))
+        asyncio.run(controller.async_setup())
+        self.assertEqual(len(hass.services.calls), 6)
+        self.assertEqual(
+            hass.services.calls[0]["start_time"],
+            (NOW - timedelta(days=30)).isoformat(),
+        )
 
     def test_history_import_failure_is_not_fatal(self) -> None:
         class BrokenServices(FakeServices):

@@ -26,7 +26,8 @@ DEFAULT_USE_SIGNAL = True
 DEFAULT_USE_FIND = True
 DEFAULT_HALF_LIFE_DAYS = 14.0
 DEFAULT_IMPORT_HISTORY = True
-DEFAULT_IMPORT_DAYS = 30
+# Upper bound for Recorder import; the actual window follows purge_keep_days.
+MAX_IMPORT_DAYS = 30
 
 MIN_UPDATE_INTERVAL = 30
 MAX_UPDATE_INTERVAL = 600

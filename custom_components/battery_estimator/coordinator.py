@@ -34,12 +34,12 @@ from .const import (
     CONF_USE_FIND,
     CONF_USE_SIGNAL,
     DEFAULT_HALF_LIFE_DAYS,
-    DEFAULT_IMPORT_DAYS,
     DEFAULT_IMPORT_HISTORY,
     DEFAULT_UPDATE_INTERVAL,
     DEFAULT_USE_FIND,
     DEFAULT_USE_SIGNAL,
     DOMAIN,
+    MAX_IMPORT_DAYS,
     MAX_UPDATE_INTERVAL,
     MIN_UPDATE_INTERVAL,
     STORAGE_KEY_PREFIX,
@@ -110,6 +110,20 @@ def map_mode_load(value: Any) -> float:
     if text in ("", "none", "off", "false", "idle", "not tracking", "unavailable", "unknown"):
         return 0.0
     return 1.0
+
+
+def _recorder_keep_days(hass: HomeAssistant) -> int | None:
+    """Return the configured Recorder retention in days, if available."""
+    try:
+        from homeassistant.helpers.recorder import get_instance  # noqa: PLC0415
+
+        keep_days = getattr(get_instance(hass), "keep_days", None)
+    except (ImportError, KeyError, AttributeError):
+        return None
+    if isinstance(keep_days, bool) or not isinstance(keep_days, (int, float)):
+        return None
+    keep_days = int(keep_days)
+    return keep_days if keep_days > 0 else None
 
 
 def normalize_signal(value: float | None) -> float | None:
@@ -197,7 +211,7 @@ class BatteryEstimatorController:
         if isinstance(stored, dict):
             self.estimator.restore_state(stored)
         elif bool(self.config.get(CONF_IMPORT_HISTORY, DEFAULT_IMPORT_HISTORY)):
-            await self._async_import_history(DEFAULT_IMPORT_DAYS)
+            await self._async_import_history(MAX_IMPORT_DAYS)
 
         now = dt_util.utcnow()
         self._initialise_from_states(now)
@@ -377,6 +391,9 @@ class BatteryEstimatorController:
         """
         if days <= 0 or not self.hass.services.has_service("recorder", "get_history"):
             return
+        keep_days = _recorder_keep_days(self.hass)
+        if keep_days is not None:
+            days = min(days, keep_days)
         entities = list(self._source_entities)
         if not entities:
             return
