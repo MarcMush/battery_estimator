@@ -622,6 +622,73 @@ class ControllerTests(unittest.TestCase):
         self.assertEqual(controller.max_level, 104.49)
         self.assertEqual(hass.services.calls, [])
 
+    def test_history_import_internal_fallback(self) -> None:
+        hass = make_hass()
+        hass.states.set(BATTERY, "48")
+        hass.services.has_history = False
+
+        class FakeRecorder:
+            keep_days = 10
+
+            async def async_add_executor_job(self, func):
+                return func()
+
+        class FakeHistoryState:
+            def __init__(self, state: str, at: datetime) -> None:
+                self.state = state
+                self.last_changed = at
+
+        def fake_get_significant_states(
+            _hass, start, end, entities, *_args
+        ):
+            self.assertIn(BATTERY, entities)
+            return {
+                BATTERY: [
+                    FakeHistoryState("60", NOW - timedelta(hours=3)),
+                    FakeHistoryState("20", NOW - timedelta(hours=2)),
+                    FakeHistoryState("0", NOW - timedelta(hours=1)),
+                ]
+            }
+
+        hass.recorder_instance = FakeRecorder()
+        history = types.ModuleType(
+            "homeassistant.components.recorder.history"
+        )
+        history.get_significant_states = fake_get_significant_states
+        recorder = types.ModuleType("homeassistant.components.recorder")
+        recorder.__path__ = []
+        recorder.get_instance = lambda _hass: _hass.recorder_instance
+        recorder.history = history
+        components = types.ModuleType("homeassistant.components")
+        components.__path__ = []
+        components.recorder = recorder
+        names = {
+            "homeassistant.components": components,
+            "homeassistant.components.recorder": recorder,
+            "homeassistant.components.recorder.history": history,
+        }
+        old = {name: sys.modules.get(name) for name in names}
+        sys.modules.update(names)
+        try:
+            entry = FakeConfigEntry(
+                {
+                    "battery_entity": BATTERY,
+                    "charging_entity": CHARGING,
+                    "influencing_entities": [],
+                    "import_history": True,
+                }
+            )
+            controller = BatteryEstimatorController(hass, entry)
+            asyncio.run(controller.async_setup())
+        finally:
+            for name, module in old.items():
+                if module is None:
+                    sys.modules.pop(name, None)
+                else:
+                    sys.modules[name] = module
+        self.assertAlmostEqual(controller.min_level, 20.0, places=6)
+        self.assertEqual(hass.services.calls, [])
+
     def test_history_import_failure_is_not_fatal(self) -> None:
         class BrokenServices(FakeServices):
             def has_service(self, domain, service):

@@ -8,7 +8,8 @@ the learned calibration and rates in Home Assistant's storage.
 from __future__ import annotations
 
 from collections.abc import Callable
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
+from functools import partial
 import logging
 from typing import Any
 
@@ -164,8 +165,8 @@ def map_influence_state(entity_id: str, state: Any) -> float | None:
     return 1.0
 
 
-def _recorder_keep_days(hass: HomeAssistant) -> int | None:
-    """Return the configured Recorder retention in days, if available."""
+def _recorder_instance(hass: HomeAssistant) -> Any:
+    """Return the Recorder instance, if Recorder is loaded."""
     try:
         from homeassistant.components.recorder import get_instance  # noqa: PLC0415
     except ImportError:
@@ -174,9 +175,17 @@ def _recorder_keep_days(hass: HomeAssistant) -> int | None:
         except ImportError:
             return None
     try:
-        keep_days = getattr(get_instance(hass), "keep_days", None)
+        return get_instance(hass)
     except (KeyError, AttributeError):
         return None
+
+
+def _recorder_keep_days(hass: HomeAssistant) -> int | None:
+    """Return the configured Recorder retention in days, if available."""
+    instance = _recorder_instance(hass)
+    if instance is None:
+        return None
+    keep_days = getattr(instance, "keep_days", None)
     if isinstance(keep_days, bool) or not isinstance(keep_days, (int, float)):
         return None
     keep_days = int(keep_days)
@@ -274,6 +283,14 @@ class BatteryEstimatorController:
         import_enabled = bool(
             self.config.get(CONF_IMPORT_HISTORY, DEFAULT_IMPORT_HISTORY)
         )
+        _LOGGER.info(
+            "Battery Estimator setup: battery=%s stored=%s import=%s "
+            "influences=%s",
+            self.battery_entity,
+            isinstance(stored, dict),
+            import_enabled,
+            self.influencing_entities,
+        )
         if isinstance(stored, dict):
             model_changed = stored.get("influences") != list(
                 self.influencing_entities
@@ -293,11 +310,25 @@ class BatteryEstimatorController:
                 )
         elif import_enabled:
             await self._async_import_history(MAX_IMPORT_DAYS)
+        else:
+            _LOGGER.warning(
+                "History import is disabled in the config entry; learned "
+                "limits stay at defaults until learned live"
+            )
 
         now = dt_util.utcnow()
         self._initialise_from_states(now)
         self._attach_listeners()
         self._notify()
+        _LOGGER.info(
+            "Battery Estimator ready: raw=%s percent=%s min_raw=%.2f "
+            "max_raw=%.2f shutdowns=%s",
+            self.estimator.raw,
+            self.estimator.percent(),
+            self.estimator.min_raw,
+            self.estimator.raw_max + self.estimator.top_reserve,
+            self.estimator.shutdowns,
+        )
 
     async def async_shutdown(self) -> None:
         """Detach listeners and flush learned state."""
@@ -431,16 +462,84 @@ class BatteryEstimatorController:
     # ------------------------------------------------------------------
     # Optional Recorder history import
     # ------------------------------------------------------------------
+    async def _async_fetch_recorder_internal(
+        self, entities: list[str], start: datetime, end: datetime
+    ) -> list[tuple[datetime, int, str, str]]:
+        """Read Recorder history without the recorder.get_history action."""
+        instance = _recorder_instance(self.hass)
+        if instance is None or not hasattr(instance, "async_add_executor_job"):
+            return []
+        try:
+            from homeassistant.components.recorder.history import (  # noqa: PLC0415
+                get_significant_states,
+            )
+        except ImportError:
+            try:
+                from homeassistant.components.recorder.history.modern import (  # noqa: PLC0415
+                    get_significant_states,
+                )
+            except ImportError:
+                return []
+        try:
+            states = await instance.async_add_executor_job(
+                partial(
+                    get_significant_states,
+                    self.hass,
+                    start - timedelta(microseconds=1),
+                    end,
+                    entities,
+                    None,
+                    True,
+                    True,
+                    False,
+                    True,
+                )
+            )
+        except Exception as err:  # noqa: BLE001 - optional feature
+            _LOGGER.warning("Internal Recorder history query failed: %s", err)
+            return []
+        events: list[tuple[datetime, int, str, str]] = []
+        for entity_id, items in (states or {}).items():
+            if entity_id not in entities:
+                continue
+            order = entities.index(entity_id)
+            for item in items or []:
+                if isinstance(item, dict):
+                    state_value = item.get("state")
+                    stamp = item.get("last_changed") or item.get("last_updated")
+                else:
+                    state_value = getattr(item, "state", None)
+                    stamp = getattr(item, "last_changed", None) or getattr(
+                        item, "last_updated", None
+                    )
+                if state_value is None or stamp is None:
+                    continue
+                if isinstance(stamp, datetime):
+                    timestamp = stamp
+                else:
+                    try:
+                        timestamp = datetime.fromisoformat(
+                            str(stamp).replace("Z", "+00:00")
+                        )
+                    except ValueError:
+                        continue
+                if timestamp.tzinfo is None:
+                    timestamp = timestamp.replace(tzinfo=timezone.utc)
+                events.append(
+                    (timestamp, order, entity_id, str(state_value))
+                )
+        return events
+
     async def _async_import_history(
         self, days: int, *, rates_only: bool = False
     ) -> None:
         """Seed calibration and rates from recent Recorder history.
 
-        Uses the public recorder.get_history action when it exists. Any
-        failure (older Home Assistant, no recorder, non-admin context) is
-        non-fatal: the estimator simply learns from live data instead.
+        Uses the public recorder.get_history action when it exists, with a
+        direct Recorder history fallback. Any failure is non-fatal: the
+        estimator simply learns from live data instead.
         """
-        if days <= 0 or not self.hass.services.has_service("recorder", "get_history"):
+        if days <= 0:
             return
         keep_days = _recorder_keep_days(self.hass)
         if keep_days is not None:
@@ -451,63 +550,113 @@ class BatteryEstimatorController:
 
         end = dt_util.utcnow()
         start = end - timedelta(days=days)
-        # Recorder limits each call to 1000 records per entity. Five-day
+        # Recorder limits each run to 1000 records per entity. Five-day
         # windows stay well below that even with frequent battery reports.
         window = timedelta(days=min(5, max(1, days)))
         events: list[tuple[datetime, int, str, str]] = []
+        has_service = self.hass.services.has_service(
+            "recorder", "get_history"
+        )
+        _LOGGER.info(
+            "Importing Recorder history: days=%s keep_days=%s service=%s "
+            "entities=%s",
+            days,
+            keep_days,
+            has_service,
+            entities,
+        )
 
-        cursor = start
-        while cursor < end:
-            window_end = min(end, cursor + window)
-            try:
-                response = await self.hass.services.async_call(
-                    "recorder",
-                    "get_history",
-                    {
-                        "entity_id": entities,
-                        "start_time": cursor.isoformat(),
-                        "end_time": window_end.isoformat(),
-                        "allow_truncation": True,
-                    },
-                    blocking=True,
-                    return_response=True,
-                )
-            except Exception as err:  # noqa: BLE001 - optional feature
-                _LOGGER.debug(
-                    "Could not import Recorder history window %s to %s: %s",
-                    cursor.isoformat(),
-                    window_end.isoformat(),
-                    err,
-                )
-                cursor = window_end
-                continue
-            history = (response or {}).get("history", response or {})
-            for entity_id, segments in (history or {}).items():
-                if entity_id not in entities:
-                    continue
-                order = entities.index(entity_id)
-                for segment in segments or []:
-                    start_value = segment.get("start")
-                    state_value = segment.get("state")
-                    if start_value is None or state_value is None:
-                        continue
-                    try:
-                        timestamp = datetime.fromisoformat(
-                            str(start_value).replace("Z", "+00:00")
-                        )
-                    except ValueError:
-                        continue
-                    events.append(
-                        (timestamp, order, entity_id, str(state_value))
+        if has_service:
+            cursor = start
+            while cursor < end:
+                window_end = min(end, cursor + window)
+                try:
+                    response = await self.hass.services.async_call(
+                        "recorder",
+                        "get_history",
+                        {
+                            "entity_id": entities,
+                            "start_time": cursor.isoformat(),
+                            "end_time": window_end.isoformat(),
+                            "allow_truncation": True,
+                        },
+                        blocking=True,
+                        return_response=True,
                     )
-            cursor = window_end
-        if len(events) == 0:
-            _LOGGER.debug("No Recorder history found to import")
-            return
+                except Exception as err:  # noqa: BLE001 - optional feature
+                    _LOGGER.warning(
+                        "Recorder history window %s to %s failed: %s",
+                        cursor.isoformat(),
+                        window_end.isoformat(),
+                        err,
+                    )
+                    cursor = window_end
+                    continue
+                history = (response or {}).get("history", response or {})
+                for entity_id, segments in (history or {}).items():
+                    if entity_id not in entities:
+                        continue
+                    order = entities.index(entity_id)
+                    for segment in segments or []:
+                        start_value = segment.get("start")
+                        state_value = segment.get("state")
+                        if start_value is None or state_value is None:
+                            continue
+                        try:
+                            timestamp = datetime.fromisoformat(
+                                str(start_value).replace("Z", "+00:00")
+                            )
+                        except ValueError:
+                            continue
+                        events.append(
+                            (timestamp, order, entity_id, str(state_value))
+                        )
+                cursor = window_end
+        else:
+            _LOGGER.warning(
+                "recorder.get_history action is not available; using "
+                "direct Recorder history"
+            )
 
         if not events:
+            _LOGGER.info(
+                "No events from recorder.get_history; trying direct "
+                "Recorder history"
+            )
+            events = await self._async_fetch_recorder_internal(
+                entities, start, end
+            )
+        if not events:
+            _LOGGER.warning(
+                "History import found no events: entities=%s days=%s "
+                "service=%s",
+                entities,
+                days,
+                has_service,
+            )
             return
+
         events.sort(key=lambda item: (item[0], item[1]))
+        counts: dict[str, int] = {}
+        zero_readings = 0
+        last_battery: str | None = None
+        for _timestamp, _order, entity_id, state in events:
+            counts[entity_id] = counts.get(entity_id, 0) + 1
+            if entity_id == self.battery_entity:
+                last_battery = state
+                try:
+                    if float(state) <= 0.01:
+                        zero_readings += 1
+                except ValueError:
+                    pass
+        _LOGGER.info(
+            "Replaying %s history events: counts=%s zero_battery=%s "
+            "last_battery=%s",
+            len(events),
+            counts,
+            zero_readings,
+            last_battery,
+        )
         temp = BatteryEstimator(
             influences=self.influencing_entities,
             influence_priors=self._influence_priors,
@@ -524,7 +673,9 @@ class BatteryEstimatorController:
                     last_seen[entity_id] = state
             temp.refit_rates(end)
         except Exception as err:  # noqa: BLE001 - optional feature
-            _LOGGER.debug("Recorder history replay failed: %s", err)
+            _LOGGER.warning(
+                "Recorder history replay failed: %s", err, exc_info=True
+            )
             return
 
         est = self.estimator
@@ -541,13 +692,27 @@ class BatteryEstimatorController:
         )
         _LOGGER.info(
             "Imported %s history events: min_raw=%.2f top_reserve=%.2f "
-            "post100=%.1fh rates=%s",
+            "post100=%.1fh rates=%s shutdowns=%s",
             len(events),
             est.min_raw,
             est.top_reserve,
             est.post100_hours,
             learned,
+            est.shutdowns,
         )
+        if (
+            not rates_only
+            and est.min_raw <= 0.0
+            and est.top_reserve <= 0.0
+            and not est.shutdowns
+        ):
+            _LOGGER.warning(
+                "History import finished but learned limits are still empty: "
+                "battery_events=%s zero_battery=%s last_battery=%s",
+                counts.get(self.battery_entity, 0),
+                zero_readings,
+                last_battery,
+            )
 
     # ------------------------------------------------------------------
     # Entity data
