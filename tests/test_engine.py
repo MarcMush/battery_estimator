@@ -20,18 +20,13 @@ T0 = datetime(2026, 1, 1, tzinfo=UTC)
 class EstimatorTests(unittest.TestCase):
     def make_estimator(self, **kwargs) -> BatteryEstimator:
         defaults = dict(
-            use_signal=False,
-            use_find=True,
             min_raw=20.0,
             top_reserve=0.0,
             post100_hours=6.0,
-            rates={
-                "idle_low_signal": 0.5,
-                "idle_high_signal": 0.8,
-                "active_extra": 6.5,
-                "find_extra": 0.2,
-                "charge": 20.0,
-            },
+            charge=20.0,
+            influences=("tracking",),
+            influence_priors={"tracking": 6.5},
+            base_rate=0.5,
         )
         defaults.update(kwargs)
         estimator = BatteryEstimator(**defaults)
@@ -41,7 +36,7 @@ class EstimatorTests(unittest.TestCase):
     def test_tracking_drains_faster_than_idle(self) -> None:
         idle = self.make_estimator()
         active = self.make_estimator()
-        active.set_activity(T0, load=1.0)
+        active.set_influence("tracking", 1.0, T0)
         for minutes in range(1, 31):
             now = T0 + timedelta(minutes=minutes)
             idle.tick(now)
@@ -55,7 +50,7 @@ class EstimatorTests(unittest.TestCase):
 
     def test_new_reading_is_taken_as_truth(self) -> None:
         estimator = self.make_estimator()
-        estimator.set_activity(T0, load=1.0)
+        estimator.set_influence("tracking", 1.0, T0)
         estimator.tick(T0 + timedelta(hours=1))
         self.assertLess(estimator.s, 75.0)
         # A fresh raw reading snaps the estimate back to the calibrated value.
@@ -200,17 +195,12 @@ class EstimatorTests(unittest.TestCase):
 
     def test_no_charging_sensor_infers_and_clears_post100_state(self) -> None:
         estimator = BatteryEstimator(
-            use_signal=False,
-            use_find=False,
             min_raw=20.0,
             top_reserve=0.0,
-            rates={
-                "idle_low_signal": 0.5,
-                "idle_high_signal": 0.8,
-                "active_extra": 6.5,
-                "find_extra": 0.2,
-                "charge": 20.0,
-            },
+            charge=20.0,
+            influences=("tracking",),
+            influence_priors={"tracking": 6.5},
+            base_rate=0.5,
         )
         estimator.set_raw(40.0, T0)
         estimator.set_raw(50.0, T0 + timedelta(minutes=30))
@@ -236,55 +226,88 @@ class EstimatorTests(unittest.TestCase):
 
     def test_rate_refit_recovers_synthetic_rates(self) -> None:
         estimator = BatteryEstimator(
-            use_signal=True,
-            use_find=False,
             min_raw=15.0,
-            rates={
-                "idle_low_signal": 0.5,
-                "idle_high_signal": 0.9,
-                "active_extra": 3.0,  # prior deliberately far from truth
-                "find_extra": 0.1,
-                "charge": 20.0,
-            },
-            prior_hours=(0.5, 0.5, 0.5, 0.5),
+            influences=("tracking", "signal"),
+            influence_priors={"tracking": 3.0, "signal": 0.5},
+            base_rate=0.5,
+            half_life_days=14.0,
         )
         base_time = T0 - timedelta(days=1)
         for index in range(60):
             timestamp = base_time + timedelta(minutes=index * 10)
-            estimator.observations.append((timestamp, [0.0, 0.0, 1.0, 0.0], 6.0))
-            estimator.observations.append((timestamp, [1.0, 0.0, 0.0, 0.0], 0.3))
-            estimator.observations.append((timestamp, [0.0, 1.0, 0.0, 0.0], 0.9))
+            estimator.observations.append((timestamp, [1.0, 1.0, 0.0], 6.4))
+            estimator.observations.append((timestamp, [1.0, 0.0, 0.0], 0.4))
+            estimator.observations.append((timestamp, [1.0, 0.0, 1.0], 0.9))
         estimator.refit_rates(T0)
-        self.assertAlmostEqual(estimator.rates[0], 0.3, delta=0.15)
-        self.assertAlmostEqual(estimator.rates[1], 0.9, delta=0.15)
-        self.assertAlmostEqual(estimator.rates[2], 6.0, delta=0.6)
+        self.assertAlmostEqual(estimator.base_rate, 0.4, delta=0.12)
+        self.assertAlmostEqual(estimator.influence_rates["tracking"], 6.0, delta=0.6)
+        self.assertAlmostEqual(estimator.influence_rates["signal"], 0.5, delta=0.2)
 
-        # Prediction uses the learned state rates.
-        estimator.signal = 20.0
-        estimator.load = 0.0
+        # Prediction uses the learned rates.
+        estimator.set_influence("tracking", 0.0, T0)
+        estimator.set_influence("signal", 0.0, T0)
         low = estimator.discharge_rate()
-        estimator.signal = 80.0
+        estimator.set_influence("signal", 1.0, T0)
         high = estimator.discharge_rate()
-        estimator.load = 1.0
+        estimator.set_influence("tracking", 1.0, T0)
         tracking = estimator.discharge_rate()
         self.assertLess(low, high)
         self.assertGreater(tracking, high + 4.0)
 
-    def test_find_my_dog_feature_is_optional(self) -> None:
-        estimator = self.make_estimator(use_find=True, top_reserve=0.0)
-        estimator.set_activity(T0, load=1.0, find=True)
-        with_find = estimator.discharge_rate()
-        estimator.set_activity(T0, find=False)
-        without_find = estimator.discharge_rate()
-        self.assertAlmostEqual(with_find - without_find, 0.2, places=6)
-
-        disabled = self.make_estimator(use_find=False)
-        disabled.set_activity(T0, load=1.0, find=True)
-        self.assertAlmostEqual(
-            disabled.discharge_rate(),
-            disabled.rates[0] + disabled.rates[2],
-            places=6,
+    def test_any_number_of_influences_adds_drain(self) -> None:
+        estimator = self.make_estimator(
+            influences=("tracking", "cadence"),
+            influence_priors={"tracking": 6.5, "cadence": 0.2},
         )
+        estimator.set_influence("tracking", 1.0, T0)
+        estimator.set_influence("cadence", 1.0, T0)
+        urgent = estimator.discharge_rate()
+        estimator.set_influence("cadence", 0.5, T0)
+        standard = estimator.discharge_rate()
+        estimator.set_influence("cadence", 0.0, T0)
+        economy = estimator.discharge_rate()
+        self.assertAlmostEqual(urgent - standard, 0.1, places=6)
+        self.assertAlmostEqual(standard - economy, 0.1, places=6)
+
+        # Unknown keys are ignored and the base rate remains when no sensor is active.
+        estimator.set_influence("unknown", 1.0, T0)
+        estimator.set_influence("tracking", 0.0, T0)
+        self.assertAlmostEqual(estimator.discharge_rate(), 0.5, places=6)
+
+        bare = self.make_estimator(influences=())
+        self.assertAlmostEqual(bare.discharge_rate(), 0.5, places=6)
+
+    def test_restore_resets_rates_when_sensor_set_changes(self) -> None:
+        estimator = self.make_estimator(
+            influences=("tracking", "cadence"),
+            influence_priors={"tracking": 6.5, "cadence": 0.2},
+        )
+        estimator.base_rate = 0.4
+        estimator.influence_rates["cadence"] = 0.3
+        estimator.min_raw = 17.35
+        estimator.observations.append((T0, [1.0, 1.0, 1.0], 6.0))
+        stored = estimator.export_state()
+
+        same = BatteryEstimator(
+            influences=("tracking", "cadence"),
+            influence_priors={"tracking": 6.5, "cadence": 0.2},
+        )
+        same.restore_state(stored)
+        self.assertEqual(same.min_raw, 17.35)
+        self.assertAlmostEqual(same.base_rate, 0.4, places=6)
+        self.assertAlmostEqual(same.influence_rates["cadence"], 0.3, places=6)
+        self.assertEqual(len(same.observations), 1)
+
+        changed = BatteryEstimator(
+            influences=("tracking",),
+            influence_priors={"tracking": 6.5},
+            base_rate=0.3,
+        )
+        changed.restore_state(stored)
+        self.assertEqual(changed.min_raw, 17.35)
+        self.assertAlmostEqual(changed.base_rate, 0.3, places=6)
+        self.assertEqual(changed.influence_rates, {"tracking": 6.5})
+        self.assertEqual(changed.observations, [])
 
 
 class ReplayTests(unittest.TestCase):
@@ -304,8 +327,10 @@ class ReplayTests(unittest.TestCase):
         self.assertLess(snapshot["post100_hours"], 8.0)
         self.assertAlmostEqual(snapshot["step"], 100.0 / 98.0, delta=0.02)
         self.assertGreaterEqual(snapshot["observations"], 500)
-        self.assertLessEqual(snapshot["rates"][0], snapshot["rates"][1])
-        self.assertGreater(snapshot["rates"][2], 5.0)
+        self.assertGreater(snapshot["base_rate"], 0.05)
+        self.assertLess(snapshot["base_rate"], 0.5)
+        self.assertGreater(snapshot["influence_rates"]["status"], 5.0)
+        self.assertGreater(snapshot["influence_rates"]["signal"], 0.1)
         self.assertGreaterEqual(snapshot["shutdown_samples"], 3)
 
         # Every raw zero reading is reported as 0%.

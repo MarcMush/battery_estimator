@@ -277,10 +277,11 @@ from battery_estimator import config_flow, sensor as sensor_module  # noqa: E402
 
 COMPANION_EXPECTED = {
     "charging_entity": "binary_sensor.kafi_charging_status",
-    "tracking_status_entity": "sensor.kafi_live_tracking_status",
-    "tracking_mode_entity": "sensor.kafi_live_tracking_mode",
-    "live_tracking_entity": "binary_sensor.kafi_live_tracking",
-    "signal_entity": "sensor.kafi_signal_strength",
+    "influencing_entities": [
+        "sensor.kafi_live_tracking_status",
+        "select.kafi_phone_home_cadence",
+        "sensor.kafi_signal_strength",
+    ],
 }
 
 
@@ -337,6 +338,7 @@ def make_registry():
         "sensor.kafi_live_tracking_mode": "sensor",
         "binary_sensor.kafi_live_tracking": "binary_sensor",
         "sensor.kafi_signal_strength": "sensor",
+        "select.kafi_phone_home_cadence": "select",
         "button.kafi_find_my_dog": "button",
         "sensor.kafi_last_message_received": "sensor",
     }
@@ -374,20 +376,31 @@ class ConfigFlowTests(unittest.TestCase):
                 "sensor.kafi_live_tracking_mode": object(),
                 "binary_sensor.kafi_live_tracking": object(),
                 "sensor.kafi_signal_strength": object(),
+                "select.kafi_phone_home_cadence": object(),
             }
         )
         found = config_flow.discover_companions(hass, BATTERY)
         self.assertEqual(found["charging_entity"], "sensor.kafi_charging_status")
         self.assertEqual(
-            found["tracking_status_entity"], "sensor.kafi_live_tracking_status"
+            found["influencing_entities"],
+            [
+                "sensor.kafi_live_tracking_status",
+                "select.kafi_phone_home_cadence",
+                "sensor.kafi_signal_strength",
+            ],
         )
+
+    def test_discover_non_pitpat_has_no_default_influences(self) -> None:
+        hass = FakeHass(make_registry())
+        hass.device_registry.async_get = lambda device_id: types.SimpleNamespace(
+            identifiers={("other", "tracker")},
+            manufacturer="Other",
+        )
+        found = config_flow.discover_companions(hass, BATTERY)
+        self.assertEqual(found["influencing_entities"], [])
         self.assertEqual(
-            found["tracking_mode_entity"], "sensor.kafi_live_tracking_mode"
+            found["charging_entity"], "binary_sensor.kafi_charging_status"
         )
-        self.assertEqual(
-            found["live_tracking_entity"], "binary_sensor.kafi_live_tracking"
-        )
-        self.assertEqual(found["signal_entity"], "sensor.kafi_signal_strength")
 
     def test_config_flow_user_and_companions_steps(self) -> None:
         hass = FakeHass(make_registry())
@@ -426,7 +439,6 @@ class ConfigFlowTests(unittest.TestCase):
                     "battery_entity": BATTERY,
                     **COMPANION_EXPECTED,
                     "import_history": False,
-                    "signal_entity": "",
                 }
             )
         )
@@ -437,7 +449,29 @@ class ConfigFlowTests(unittest.TestCase):
         self.assertEqual(
             result["data"]["charging_entity"], "binary_sensor.kafi_charging_status"
         )
-        self.assertNotIn("signal_entity", result["data"])
+        self.assertEqual(
+            result["data"]["influencing_entities"],
+            COMPANION_EXPECTED["influencing_entities"],
+        )
+
+    def test_config_flow_allows_no_influencing_sensors(self) -> None:
+        hass = FakeHass(make_registry())
+        flow = config_flow.BatteryEstimatorConfigFlow()
+        flow.hass = hass
+        asyncio.run(flow.async_step_user({"battery_entity": BATTERY}))
+        result = asyncio.run(
+            flow.async_step_companions(
+                {
+                    "battery_entity": BATTERY,
+                    "charging_entity": "",
+                    "influencing_entities": [],
+                    "import_history": False,
+                }
+            )
+        )
+        self.assertEqual(result["type"], "create_entry")
+        self.assertNotIn("charging_entity", result["data"])
+        self.assertNotIn("influencing_entities", result["data"])
 
     def test_options_flow_defaults_and_submit(self) -> None:
         hass = FakeHass(make_registry())
@@ -446,25 +480,44 @@ class ConfigFlowTests(unittest.TestCase):
         form = asyncio.run(flow.async_step_init(None))
         self.assertEqual(form["type"], "form")
         self.assertEqual(form["step_id"], "init")
+        fields = [
+            field for field in form["data_schema"].schema
+            if isinstance(field, FakeMarker)
+        ]
         defaults = {
             field.key: field.default
-            for field in form["data_schema"].schema
-            if isinstance(field, FakeMarker)
+            for field in fields
+            if field.default is not ...
         }
-        self.assertEqual(defaults["update_interval"], 120)
-        self.assertEqual(defaults["use_signal"], True)
-        self.assertEqual(defaults["use_find"], True)
-        self.assertEqual(defaults["half_life_days"], 14.0)
+        self.assertEqual(
+            defaults, {"update_interval": 120, "half_life_days": 14.0}
+        )
+        self.assertIn(
+            "influencing_entities", [field.key for field in fields]
+        )
 
         submitted = {
             "update_interval": 90,
-            "use_signal": False,
-            "use_find": True,
+            "influencing_entities": [
+                "sensor.kafi_live_tracking_status",
+                "select.kafi_phone_home_cadence",
+            ],
             "half_life_days": 7.0,
         }
         result = asyncio.run(flow.async_step_init(submitted))
         self.assertEqual(result["type"], "create_entry")
         self.assertEqual(result["data"], submitted)
+
+        empty = asyncio.run(
+            flow.async_step_init(
+                {
+                    "update_interval": 90,
+                    "influencing_entities": [],
+                    "half_life_days": 7.0,
+                }
+            )
+        )
+        self.assertEqual(empty["data"]["influencing_entities"], [])
 
 
 class FakeController:
@@ -557,7 +610,7 @@ class AssetTests(unittest.TestCase):
         option_fields = set(strings["options"]["step"]["init"]["data"])
         self.assertEqual(
             option_fields,
-            {"update_interval", "use_signal", "use_find", "half_life_days"},
+            {"update_interval", "influencing_entities", "half_life_days"},
         )
 
 

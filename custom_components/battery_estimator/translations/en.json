@@ -9,14 +9,11 @@
         }
       },
       "companions": {
-        "title": "Companion sensors",
-        "description": "Optionally adjust the sensors used for {battery_entity}. Charging, tracking and signal strength improve the estimate. Leave a field empty to disable that input.",
+        "title": "Battery inputs",
+        "description": "Adjust the inputs used for {battery_entity}. Select the charging sensor and any sensors that affect battery drain. Select as many or as few discharge sensors as you want. PitPat trackers preselect tracking status, phone home cadence and signal strength.",
         "data": {
           "charging_entity": "Charging sensor (optional)",
-          "tracking_status_entity": "Tracking status sensor (optional)",
-          "tracking_mode_entity": "Tracking mode sensor (optional)",
-          "live_tracking_entity": "Live tracking binary sensor (optional)",
-          "signal_entity": "Signal strength sensor (optional)",
+          "influencing_entities": "Sensors that affect battery drain (optional)",
           "import_history": "Import recent Recorder history (up to 30 days, limited by your Recorder retention) to learn calibration and rates"
         }
       }
@@ -31,8 +28,7 @@
         "title": "Battery Estimator options",
         "data": {
           "update_interval": "Update interval (seconds)",
-          "use_signal": "Use signal strength in the discharge model",
-          "use_find": "Learn a separate Find my dog discharge rate",
+          "influencing_entities": "Sensors that affect battery drain (optional)",
           "half_life_days": "Recent-data half-life for rate recalculation (days)"
         }
       }

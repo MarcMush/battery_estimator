@@ -14,13 +14,14 @@ from datetime import datetime, timedelta, timezone
 import csv
 import json
 from pathlib import Path
-import statistics
 import sys
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "custom_components" / "battery_estimator"))
 
 from engine import BatteryEstimator  # noqa: E402
+
+PRIORS = {"status": 7.2, "cadence": 0.2, "signal": 0.3}
 
 
 def parse_time(value: str) -> datetime:
@@ -46,71 +47,98 @@ def find_entity(rows: dict[str, list], suffix: str) -> list[tuple[datetime, str]
     return []
 
 
-def tracking_load(status: str) -> float:
-    text = status.lower()
+def clamp(value: float, low: float, high: float) -> float:
+    return low if value < low else high if value > high else value
+
+
+def tracking_load(state: str) -> float:
+    text = state.lower()
     if "not track" in text or "idle" in text or text in ("off", "none"):
         return 0.0
     if "wait" in text:
         return 0.25
     if "listen" in text or "satellite" in text:
         return 0.75
-    if "track" in text or "live" in text:
+    if "track" in text or "live" in text or "walk" in text or "find" in text:
         return 1.0
     return 0.0
 
 
-def number(state: str) -> float | None:
+def cadence_level(state: str) -> float | None:
+    text = state.strip().lower()
+    if text in ("economy", "eco"):
+        return 0.0
+    if text == "standard":
+        return 0.5
+    if text == "urgent":
+        return 1.0
+    return None
+
+
+def signal_level(state: str) -> float | None:
     try:
-        return float(state)
+        value = float(state)
     except (TypeError, ValueError):
         return None
+    if value < 0:
+        normalized = clamp((value + 120.0) / 70.0 * 100.0, 0.0, 100.0)
+    elif value <= 5.0:
+        normalized = clamp(value * 25.0, 0.0, 100.0)
+    else:
+        normalized = clamp(value, 0.0, 100.0)
+    return clamp((normalized - 40.0) / 20.0, 0.0, 1.0)
 
 
 def build_events(rows: dict[str, list]) -> list[tuple[datetime, int, str, object]]:
     events: list[tuple[datetime, int, str, object]] = []
 
     for timestamp, state in find_entity(rows, "battery_level"):
-        value = number(state)
-        if value is not None:
-            events.append((timestamp, 0, "battery", value))
+        try:
+            value = float(state)
+        except (TypeError, ValueError):
+            continue
+        events.append((timestamp, 0, "battery", value))
 
     for timestamp, state in find_entity(rows, "charging_status") or find_entity(rows, "charging"):
         if state in ("on", "off"):
             events.append((timestamp, 1, "charging", state == "on"))
 
     statuses = find_entity(rows, "live_tracking_status") or find_entity(rows, "tracking_status")
+    if not statuses:
+        statuses = find_entity(rows, "live_tracking_mode") or find_entity(rows, "tracking_mode")
     for timestamp, state in statuses:
         if state not in ("unavailable", "unknown", ""):
-            events.append((timestamp, 2, "load", tracking_load(state)))
+            events.append((timestamp, 2, "status", tracking_load(state)))
 
-    modes = find_entity(rows, "live_tracking_mode") or find_entity(rows, "tracking_mode")
-    for timestamp, state in modes:
-        if state not in ("unavailable", "unknown", ""):
-            events.append((timestamp, 3, "find", "find" in state.lower()))
-
-    live = find_entity(rows, "live_tracking")
-    if not statuses:
-        for timestamp, state in live:
-            if state in ("on", "off"):
-                events.append((timestamp, 2, "load", 1.0 if state == "on" else 0.0))
+    cadences = find_entity(rows, "phone_home_cadence") or find_entity(rows, "gps_mode")
+    for timestamp, state in cadences:
+        level = cadence_level(state)
+        if level is not None:
+            events.append((timestamp, 3, "cadence", level))
 
     for timestamp, state in find_entity(rows, "signal_strength"):
-        value = number(state)
-        if value is not None:
-            events.append((timestamp, 4, "signal", value))
+        level = signal_level(state)
+        if level is not None:
+            events.append((timestamp, 4, "signal", level))
 
     events.sort(key=lambda item: (item[0], item[1]))
+    if events and not cadences:
+        # The development history stayed in Urgent cadence.
+        events.insert(0, (events[0][0], -1, "cadence", 1.0))
     return events
 
 
 def replay(events, *, min_raw=0.0, top_reserve=0.0, post100_hours=6.0,
-           use_signal=True, use_find=True, tick_seconds=60):
+           use_signal=True, tick_seconds=60):
+    influences = ["status", "cadence"]
+    if use_signal:
+        influences.append("signal")
     estimator = BatteryEstimator(
         min_raw=min_raw,
         top_reserve=top_reserve,
         post100_hours=post100_hours,
-        use_signal=use_signal,
-        use_find=use_find,
+        influences=influences,
+        influence_priors={key: PRIORS[key] for key in influences},
     )
     samples = []
     if not events:
@@ -127,12 +155,8 @@ def replay(events, *, min_raw=0.0, top_reserve=0.0, post100_hours=6.0,
             estimator.set_raw(value, timestamp)
         elif kind == "charging":
             estimator.set_charging(value, timestamp)
-        elif kind == "load":
-            estimator.set_activity(timestamp, load=value)
-        elif kind == "find":
-            estimator.set_activity(timestamp, find=value)
-        elif kind == "signal":
-            estimator.set_activity(timestamp, signal=value)
+        elif kind in estimator.influence_values:
+            estimator.set_influence(kind, value, timestamp)
 
     end = events[-1][0] + timedelta(minutes=1)
     while current <= end:
@@ -196,7 +220,6 @@ def main():
     parser.add_argument("--top-reserve", type=float, default=0.0)
     parser.add_argument("--post100-hours", type=float, default=6.0)
     parser.add_argument("--no-signal", action="store_true")
-    parser.add_argument("--no-find", action="store_true")
     parser.add_argument("--tick-seconds", type=int, default=60)
     parser.add_argument("--verbose", action="store_true")
     args = parser.parse_args()
@@ -210,7 +233,6 @@ def main():
         top_reserve=args.top_reserve,
         post100_hours=args.post100_hours,
         use_signal=not args.no_signal,
-        use_find=not args.no_find,
         tick_seconds=args.tick_seconds,
     )
     evaluate(events, samples, args.verbose)

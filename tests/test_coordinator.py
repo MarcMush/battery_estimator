@@ -175,28 +175,31 @@ def _install_stubs() -> None:
 _install_stubs()
 
 import homeassistant.util.dt as ha_dt  # noqa: E402
+from battery_estimator import coordinator as coordinator_module  # noqa: E402
 from battery_estimator.coordinator import (  # noqa: E402
     BatteryEstimatorController,
-    map_find_my_dog,
-    map_mode_load,
-    map_tracking_load,
+    influence_prior,
+    map_influence_state,
     normalize_signal,
 )
 
 BATTERY = "sensor.kafi_battery_level"
 CHARGING = "binary_sensor.kafi_charging_status"
 STATUS = "sensor.kafi_live_tracking_status"
-MODE = "sensor.kafi_live_tracking_mode"
+CADENCE = "select.kafi_phone_home_cadence"
 SIGNAL = "sensor.kafi_signal_strength"
+MODE = "sensor.kafi_live_tracking_mode"
+LIVE = "binary_sensor.kafi_live_tracking"
 
 
-def make_hass(battery: str = "70", status: str = "Not tracking", mode: str = "None",
-              charging: str = "off", signal: str = "20") -> FakeHass:
+def make_hass(battery: str = "70", status: str = "Not tracking",
+              cadence: str = "Urgent", charging: str = "off",
+              signal: str = "20") -> FakeHass:
     hass = FakeHass()
     hass.states.set(BATTERY, battery)
     hass.states.set(CHARGING, charging)
     hass.states.set(STATUS, status)
-    hass.states.set(MODE, mode)
+    hass.states.set(CADENCE, cadence)
     hass.states.set(SIGNAL, signal)
     return hass
 
@@ -206,9 +209,7 @@ def make_entry(import_history: bool = False) -> FakeConfigEntry:
         {
             "battery_entity": BATTERY,
             "charging_entity": CHARGING,
-            "tracking_status_entity": STATUS,
-            "tracking_mode_entity": MODE,
-            "signal_entity": SIGNAL,
+            "influencing_entities": [STATUS, CADENCE, SIGNAL],
             "import_history": import_history,
         }
     )
@@ -233,19 +234,6 @@ def tick(hass: FakeHass, at: datetime) -> None:
 
 
 class MappingTests(unittest.TestCase):
-    def test_mapping_helpers(self) -> None:
-        self.assertEqual(map_tracking_load("Not tracking"), 0.0)
-        self.assertEqual(map_tracking_load("Idle"), 0.0)
-        self.assertEqual(map_tracking_load("Waiting for connection"), 0.25)
-        self.assertEqual(map_tracking_load("Listening for satellites"), 0.75)
-        self.assertEqual(map_tracking_load("Live tracking"), 1.0)
-        self.assertEqual(map_tracking_load("on"), 1.0)
-        self.assertEqual(map_mode_load("None"), 0.0)
-        self.assertEqual(map_mode_load("Walk"), 1.0)
-        self.assertEqual(map_mode_load("Find my dog"), 1.0)
-        self.assertFalse(map_find_my_dog("Walk"))
-        self.assertTrue(map_find_my_dog("Find my dog"))
-
     def test_normalize_signal(self) -> None:
         self.assertEqual(normalize_signal(None), None)
         self.assertEqual(normalize_signal(20.0), 20.0)
@@ -253,6 +241,44 @@ class MappingTests(unittest.TestCase):
         self.assertEqual(normalize_signal(-120.0), 0.0)
         self.assertEqual(normalize_signal(-85.0), 50.0)
         self.assertEqual(normalize_signal(150.0), 100.0)
+
+    def test_influence_state_mapping(self) -> None:
+        self.assertEqual(map_influence_state(STATUS, "Not tracking"), 0.0)
+        self.assertEqual(map_influence_state(STATUS, "Idle"), 0.0)
+        self.assertEqual(map_influence_state(STATUS, "Waiting for connection"), 0.25)
+        self.assertEqual(
+            map_influence_state(STATUS, "Listening for satellites"), 0.75
+        )
+        self.assertEqual(map_influence_state(STATUS, "Tracking"), 1.0)
+        self.assertEqual(map_influence_state(STATUS, "Live tracking"), 1.0)
+        self.assertEqual(map_influence_state(MODE, "None"), 0.0)
+        self.assertEqual(map_influence_state(MODE, "Walk"), 1.0)
+        self.assertEqual(map_influence_state(MODE, "Find my dog"), 1.0)
+        self.assertEqual(map_influence_state(CADENCE, "Economy"), 0.0)
+        self.assertEqual(map_influence_state(CADENCE, "Standard"), 0.5)
+        self.assertEqual(map_influence_state(CADENCE, "Urgent"), 1.0)
+        self.assertEqual(map_influence_state(CADENCE, "urgent"), 1.0)
+        self.assertEqual(map_influence_state(SIGNAL, "20"), 0.0)
+        self.assertEqual(map_influence_state(SIGNAL, "60"), 1.0)
+        self.assertEqual(map_influence_state(SIGNAL, "4"), 1.0)
+        self.assertEqual(map_influence_state("binary_sensor.rain", "on"), 1.0)
+        self.assertEqual(map_influence_state("binary_sensor.rain", "off"), 0.0)
+        self.assertEqual(map_influence_state("sensor.count", "0"), 0.0)
+        self.assertEqual(map_influence_state("sensor.count", "5"), 1.0)
+        self.assertIsNone(map_influence_state(STATUS, "unavailable"))
+        self.assertIsNone(map_influence_state(STATUS, None))
+
+    def test_influence_priors(self) -> None:
+        self.assertEqual(influence_prior(STATUS), coordinator_module.TRACKING_PRIOR)
+        self.assertEqual(influence_prior(CADENCE), coordinator_module.CADENCE_PRIOR)
+        self.assertEqual(
+            influence_prior("select.dog_gps_mode"), coordinator_module.CADENCE_PRIOR
+        )
+        self.assertEqual(influence_prior(SIGNAL), coordinator_module.SIGNAL_PRIOR)
+        self.assertEqual(
+            influence_prior("binary_sensor.rain"),
+            coordinator_module.GENERIC_INFLUENCE_PRIOR,
+        )
 
 
 class ControllerTests(unittest.TestCase):
@@ -268,17 +294,19 @@ class ControllerTests(unittest.TestCase):
         self.assertFalse(controller.charging)
         self.assertEqual(len(hass.tick_listeners), 1)
         self.assertEqual(hass.tick_listeners[0][1], timedelta(seconds=60))
+        self.assertEqual(controller.estimator.influence_values[CADENCE], 1.0)
+        self.assertEqual(controller.estimator.influence_values[SIGNAL], 0.0)
 
         # Idle prediction between raw readings.
         tick(hass, NOW + timedelta(minutes=30))
         idle_percent = controller.percent
         self.assertLess(idle_percent, 70.0)
-        self.assertLess(70.0 - idle_percent, 0.5)
+        self.assertLess(70.0 - idle_percent, 0.8)
 
         # Tracking turns on: drain becomes much faster.
         t = NOW + timedelta(minutes=30)
         fire(hass, STATUS, "Live tracking", t)
-        self.assertEqual(controller.estimator.load, 1.0)
+        self.assertEqual(controller.estimator.influence_values[STATUS], 1.0)
         tick(hass, t + timedelta(minutes=10))
         tracking_percent = controller.percent
         tracking_drop = idle_percent - tracking_percent
@@ -295,37 +323,46 @@ class ControllerTests(unittest.TestCase):
             "extended_percent",
             "learned_min_raw_level",
             "learned_top_reserve",
-            "learned_rates_per_hour",
+            "learned_base_rate_per_hour",
+            "learned_influence_rates_per_hour",
+            "influence_values",
             "current_discharge_rate_per_hour",
             "time_to_empty_hours_at_current_rate",
-            "tracking_load",
             "charging",
         ):
             self.assertIn(key, attrs)
         self.assertEqual(attrs["raw_level"], 65.0)
-        self.assertEqual(attrs["tracking_load"], 1.0)
+        self.assertEqual(attrs["influence_values"][STATUS], 1.0)
         self.assertGreater(attrs["current_discharge_rate_per_hour"], 5.0)
 
-    def test_find_my_dog_mode_and_charging_attributes(self) -> None:
-        hass = make_hass(status="Not tracking", mode="None")
+    def test_cadence_and_charging_attributes(self) -> None:
+        hass = make_hass(status="Not tracking", cadence="Urgent")
         controller = BatteryEstimatorController(hass, make_entry())
         asyncio.run(controller.async_setup())
         # Simulate a previously learned hidden top reserve.
         controller.estimator.top_reserve = 10.0
         controller.estimator.post100_hours = 6.0
 
-        fire(hass, MODE, "Find my dog", NOW + timedelta(minutes=1))
-        self.assertEqual(controller.estimator.find, 1.0)
-        self.assertEqual(controller.estimator.load, 0.0)  # status wins
+        self.assertEqual(controller.estimator.influence_values[CADENCE], 1.0)
+        urgent_rate = controller.estimator.discharge_rate()
+        fire(hass, CADENCE, "Economy", NOW + timedelta(minutes=1))
+        self.assertEqual(controller.estimator.influence_values[CADENCE], 0.0)
+        economy_rate = controller.estimator.discharge_rate()
+        self.assertLess(economy_rate, urgent_rate)
+        fire(hass, CADENCE, "Standard", NOW + timedelta(minutes=2))
+        standard_rate = controller.estimator.discharge_rate()
+        self.assertGreater(standard_rate, economy_rate)
+        self.assertLess(standard_rate, urgent_rate)
+        fire(hass, CADENCE, "Urgent", NOW + timedelta(minutes=3))
 
-        fire(hass, CHARGING, "on", NOW + timedelta(minutes=2))
+        fire(hass, CHARGING, "on", NOW + timedelta(minutes=4))
         self.assertTrue(controller.charging)
         attrs = controller.attributes
         self.assertTrue(attrs["charging"])
         self.assertIn("time_to_full_hours", attrs)
 
         # Charging past raw 100 raises the extended value above 100.
-        t = NOW + timedelta(minutes=3)
+        t = NOW + timedelta(minutes=5)
         fire(hass, BATTERY, "100", t)
         tick(hass, t + timedelta(hours=3))
         attrs = controller.attributes
@@ -357,14 +394,53 @@ class ControllerTests(unittest.TestCase):
         self.assertEqual(controller2.estimator.min_raw, 17.35)
         expected = (25.0 - 17.35) / (100.0 - 17.35) * 100.0
         self.assertAlmostEqual(controller2.percent, expected, places=6)
-        self.assertEqual(controller2.estimator.load, 1.0)
+        self.assertEqual(controller2.estimator.influence_values[STATUS], 1.0)
+
+    def test_no_influencing_sensors_is_allowed(self) -> None:
+        hass = make_hass()
+        entry = FakeConfigEntry(
+            {
+                "battery_entity": BATTERY,
+                "charging_entity": CHARGING,
+                "influencing_entities": [],
+            }
+        )
+        controller = BatteryEstimatorController(hass, entry)
+        asyncio.run(controller.async_setup())
+        self.assertEqual(controller.influencing_entities, ())
+        self.assertAlmostEqual(controller.percent, 70.0, places=6)
+        self.assertEqual(controller.attributes["influence_values"], {})
+        self.assertAlmostEqual(
+            controller.estimator.discharge_rate(),
+            controller.estimator.base_rate,
+            places=6,
+        )
+
+    def test_legacy_companion_config_migrates_to_reduced_set(self) -> None:
+        entry = FakeConfigEntry(
+            {
+                "battery_entity": BATTERY,
+                "charging_entity": CHARGING,
+                "tracking_status_entity": STATUS,
+                "tracking_mode_entity": MODE,
+                "live_tracking_entity": LIVE,
+                "signal_entity": SIGNAL,
+            }
+        )
+        controller = BatteryEstimatorController(make_hass(), entry)
+        self.assertEqual(controller.influencing_entities, (STATUS, SIGNAL))
+
+        # An old entry that disabled signal keeps signal off.
+        entry_no_signal = FakeConfigEntry(entry.data, options={"use_signal": False})
+        controller = BatteryEstimatorController(make_hass(), entry_no_signal)
+        self.assertEqual(controller.influencing_entities, (STATUS,))
 
     def test_recorder_history_import(self) -> None:
         hass = FakeHass()
         hass.states.set(BATTERY, "48")
         hass.states.set(CHARGING, "off")
         hass.states.set(STATUS, "Not tracking")
-        hass.states.set(MODE, "None")
+        hass.states.set(CADENCE, "Urgent")
         hass.states.set(SIGNAL, "20")
         hass.services.has_history = True
         hass.recorder_instance.keep_days = 10
@@ -381,7 +457,7 @@ class ControllerTests(unittest.TestCase):
                 ],
                 CHARGING: [{"start": iso(-4), "state": "off"}],
                 STATUS: [{"start": iso(-4), "state": "Live tracking"}],
-                MODE: [{"start": iso(-4), "state": "None"}],
+                CADENCE: [{"start": iso(-4), "state": "Urgent"}],
                 SIGNAL: [{"start": iso(-4), "state": "20"}],
             }
         }
@@ -391,7 +467,8 @@ class ControllerTests(unittest.TestCase):
         est = controller.estimator
         self.assertGreater(len(est.observations), 0)
         self.assertAlmostEqual(controller.percent, 48.0, places=6)
-        self.assertEqual(est.load, 0.0)  # current state after import
+        self.assertEqual(est.influence_values[STATUS], 0.0)  # current state
+        self.assertEqual(est.influence_values[CADENCE], 1.0)  # Urgent default
         self.assertIsNotNone(controller.last_anchor)
         # Default Home Assistant retention: only two 5-day windows are queried.
         self.assertEqual(len(hass.services.calls), 2)
@@ -399,6 +476,45 @@ class ControllerTests(unittest.TestCase):
             hass.services.calls[0]["start_time"],
             (NOW - timedelta(days=10)).isoformat(),
         )
+
+    def test_changed_sensor_set_keeps_calibration_and_reseeds_rates(self) -> None:
+        hass = make_hass()
+        original = BatteryEstimatorController(hass, make_entry())
+        asyncio.run(original.async_setup())
+        original.estimator.min_raw = 17.35
+        asyncio.run(original.async_shutdown())
+
+        hass2 = make_hass()
+        hass2.services.has_history = True
+        hass2.recorder_instance.keep_days = 10
+
+        def iso(delta_hours: float) -> str:
+            return (NOW + timedelta(hours=delta_hours)).isoformat()
+
+        hass2.services.history_response = {
+            "history": {
+                BATTERY: [
+                    {"start": iso(-3), "state": "60"},
+                    {"start": iso(-2), "state": "55"},
+                ],
+                CHARGING: [{"start": iso(-4), "state": "off"}],
+                STATUS: [{"start": iso(-4), "state": "Live tracking"}],
+                SIGNAL: [{"start": iso(-4), "state": "20"}],
+            }
+        }
+        entry = FakeConfigEntry(
+            {
+                "battery_entity": BATTERY,
+                "charging_entity": CHARGING,
+                "influencing_entities": [STATUS, SIGNAL],
+                "import_history": True,
+            }
+        )
+        changed = BatteryEstimatorController(hass2, entry)
+        asyncio.run(changed.async_setup())
+        self.assertEqual(changed.estimator.min_raw, 17.35)
+        self.assertGreater(len(changed.estimator.observations), 0)
+        self.assertEqual(len(hass2.services.calls), 2)
 
     def test_history_import_uses_recorder_retention(self) -> None:
         for keep_days, expected_calls in ((10, 2), (30, 6), (60, 6)):

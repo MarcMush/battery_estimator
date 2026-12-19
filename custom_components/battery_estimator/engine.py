@@ -14,14 +14,10 @@ def clamp(value: float, low: float, high: float) -> float:
     return low if value < low else high if value > high else value
 
 
-DEFAULT_RATES = {
-    # Percent points per hour.
-    "idle_low_signal": 0.49,
-    "idle_high_signal": 0.80,
-    "active_extra": 7.18,
-    "find_extra": 0.21,
-    "charge": 23.0,
-}
+# Percent points per hour.
+DEFAULT_BASE_RATE = 0.30
+DEFAULT_INFLUENCE_RATE = 0.5
+PRIOR_HOURS = 1.0
 
 # A "step" is one raw gauge increment (1% for coarse gauges).
 DEFAULT_STEP = 1.0
@@ -50,11 +46,11 @@ class BatteryEstimator:
         min_raw: float = 0.0,
         top_reserve: float = 0.0,
         post100_hours: float = 6.0,
-        rates: dict[str, float] | None = None,
-        use_signal: bool = True,
-        use_find: bool = True,
+        charge: float = 23.0,
+        influences: tuple[str, ...] | list[str] = (),
+        influence_priors: dict[str, float] | None = None,
+        base_rate: float = DEFAULT_BASE_RATE,
         half_life_days: float = 14.0,
-        prior_hours: tuple[float, float, float, float] = (1.0, 1.0, 1.0, 3.0),
         raw_max: float = 100.0,
         step: float = DEFAULT_STEP,
     ) -> None:
@@ -63,20 +59,22 @@ class BatteryEstimator:
         self.post100_hours = clamp(float(post100_hours), 0.25, 24.0)
         self.raw_max = float(raw_max)
         self.step = clamp(float(step), 0.05, 10.0)
-        self.use_signal = use_signal
-        self.use_find = use_find
         self.half_life_days = half_life_days
-        self.prior_hours = list(prior_hours)
 
-        rates = {**DEFAULT_RATES, **(rates or {})}
-        self.rates = [
-            float(rates["idle_low_signal"]),
-            float(rates["idle_high_signal"]),
-            float(rates["active_extra"]),
-            float(rates["find_extra"]),
-        ]
-        self.priors = list(self.rates)
-        self.r_charge = float(rates["charge"])
+        # Discharge model: one base rate plus one learned extra rate for each
+        # configured influence sensor. Sensor values are 0..1.
+        self.influences = tuple(dict.fromkeys(str(key) for key in influences))
+        self.base_prior = clamp(float(base_rate), 0.02, 5.0)
+        self.base_rate = self.base_prior
+        priors = influence_priors or {}
+        self.influence_priors = {
+            key: clamp(
+                float(priors.get(key, DEFAULT_INFLUENCE_RATE)), 0.0, 50.0
+            )
+            for key in self.influences
+        }
+        self.influence_rates = dict(self.influence_priors)
+        self.r_charge = clamp(float(charge), 1.0, 100.0)
 
         self.shutdowns: list[float] = []
 
@@ -84,9 +82,7 @@ class BatteryEstimator:
         self.raw: float | None = None
         self.charging: bool | None = None  # None means no charging sensor
         self.inferred_charging = False
-        self.load = 0.0
-        self.find = 0.0
-        self.signal: float | None = None
+        self.influence_values = {key: 0.0 for key in self.influences}
 
         # Estimate.
         self.s: float | None = None
@@ -102,7 +98,7 @@ class BatteryEstimator:
         # Learning state.
         self.observations: list[tuple[datetime, list[float], float]] = []
         self.last_refit: datetime | None = None
-        self.pending = [0.0, 0.0, 0.0, 0.0]
+        self.pending = [0.0] * (1 + len(self.influences))
         self.pending_dt = 0.0
         self.pending_valid = False
         self.session_start_raw: float | None = None
@@ -158,46 +154,20 @@ class BatteryEstimator:
             return max(0.0, self.post100_hours - effective_elapsed) / factor
         return max(0.0, (self.capacity - self.s) / max(self.r_charge, 0.1))
 
-    def signal_factor(self) -> float:
-        """Map signal strength (0..100) to 0 (weak) .. 1 (strong)."""
-        if not self.use_signal:
-            return 0.0
-        if self.signal is None:
-            return 0.5
-        return clamp((self.signal - 40.0) / 20.0, 0.0, 1.0)
-
-    def discharge_rate(
-        self,
-        *,
-        load: float | None = None,
-        find: float | None = None,
-        signal_factor: float | None = None,
-    ) -> float:
+    def discharge_rate(self) -> float:
         """Return predicted discharge rate in percent points per hour."""
-        if load is None:
-            load = self.load
-        if find is None:
-            find = self.find
-        if signal_factor is None:
-            signal_factor = self.signal_factor()
-        g = signal_factor
-        idle = self.rates[0] * (1.0 - g) + self.rates[1] * g
-        extra = self.rates[2] * clamp(load, 0.0, 1.0)
-        find_extra = self.rates[3] * (1.0 if find else 0.0) if self.use_find else 0.0
-        return max(0.02, idle + extra + find_extra)
+        total = self.base_rate
+        for key in self.influences:
+            total += self.influence_rates[key] * clamp(
+                self.influence_values.get(key, 0.0), 0.0, 1.0
+            )
+        return max(0.02, total)
 
     def rate_feature(self, hours: float) -> list[float]:
         """Exposure vector for a time slice of length ``hours``."""
-        load = clamp(self.load if self.load is not None else 0.0, 0.0, 1.0)
-        find = 1.0 if (self.find and self.use_find) else 0.0
-        g = self.signal_factor()
-        active_hours = clamp(load * hours, 0.0, hours)
-        idle_hours = hours - active_hours
-        return [
-            idle_hours * (1.0 - g),
-            idle_hours * g,
-            active_hours,
-            find * hours,
+        return [hours] + [
+            clamp(self.influence_values.get(key, 0.0), 0.0, 1.0) * hours
+            for key in self.influences
         ]
 
     def snapshot(self) -> dict:
@@ -211,13 +181,18 @@ class BatteryEstimator:
             "min_raw": round(self.min_raw, 2),
             "top_reserve": round(self.top_reserve, 2),
             "post100_hours": round(self.post100_hours, 2),
-            "rates": [round(r, 3) for r in self.rates],
+            "base_rate": round(self.base_rate, 3),
+            "influence_rates": {
+                key: round(rate, 3)
+                for key, rate in self.influence_rates.items()
+            },
+            "influence_values": {
+                key: round(value, 2)
+                for key, value in self.influence_values.items()
+            },
             "charge_rate": round(self.r_charge, 2),
             "charge_speed_factor": round(self.session_charge_factor, 2),
             "step": round(self.step, 4),
-            "load": round(self.load, 2),
-            "find": bool(self.find),
-            "signal": self.signal,
             "charging": self.is_charging(),
             "rate_now": round(self.discharge_rate(), 3),
             "observations": len(self.observations),
@@ -235,7 +210,9 @@ class BatteryEstimator:
             "post100_hours": self.post100_hours,
             "step": self.step,
             "r_charge": self.r_charge,
-            "rates": list(self.rates),
+            "influences": list(self.influences),
+            "base_rate": self.base_rate,
+            "influence_rates": dict(self.influence_rates),
             "shutdowns": list(self.shutdowns),
             "observations": [
                 [timestamp.isoformat(), [round(v, 6) for v in feature], round(drop, 6)]
@@ -260,19 +237,30 @@ class BatteryEstimator:
         self.step = number("step", self.step, 0.05, 10.0)
         self.r_charge = number("r_charge", self.r_charge, 1.0, 100.0)
 
-        rates = data.get("rates")
-        if isinstance(rates, list) and len(rates) == 4:
-            try:
-                values = [float(v) for v in rates]
-            except (TypeError, ValueError):
-                values = []
-            if values:
-                self.rates = [
-                    clamp(values[0], 0.02, 5.0),
-                    clamp(values[1], 0.02, 5.0),
-                    clamp(values[2], 0.0, 50.0),
-                    clamp(values[3], 0.0, 30.0),
-                ]
+        same_model = (
+            isinstance(data.get("influences"), list)
+            and tuple(data["influences"]) == self.influences
+        )
+        self.observations = []
+        self.last_refit = None
+        if same_model:
+            self.base_rate = number("base_rate", self.base_prior, 0.02, 5.0)
+            stored_rates = data.get("influence_rates")
+            if isinstance(stored_rates, dict):
+                for key in self.influences:
+                    if key not in stored_rates:
+                        continue
+                    try:
+                        self.influence_rates[key] = clamp(
+                            float(stored_rates[key]), 0.0, 50.0
+                        )
+                    except (TypeError, ValueError):
+                        continue
+        else:
+            # The selected sensors changed. Keep calibration and charging
+            # learning, but learn the discharge model again for the new set.
+            self.base_rate = self.base_prior
+            self.influence_rates = dict(self.influence_priors)
 
         shutdowns = data.get("shutdowns")
         if isinstance(shutdowns, list):
@@ -285,7 +273,8 @@ class BatteryEstimator:
             self.shutdowns = restored_shutdowns[-MAX_SHUTDOWNS:]
 
         observations = data.get("observations")
-        if isinstance(observations, list):
+        if same_model and isinstance(observations, list):
+            expected = 1 + len(self.influences)
             restored: list[tuple[datetime, list[float], float]] = []
             for item in observations:
                 try:
@@ -294,33 +283,30 @@ class BatteryEstimator:
                     drop = float(item[2])
                 except (TypeError, ValueError, IndexError):
                     continue
-                if len(feature) == 4 and timestamp.tzinfo is not None:
+                if len(feature) == expected and timestamp.tzinfo is not None:
                     restored.append((timestamp, feature, drop))
             self.observations = restored[-MAX_OBSERVATIONS:]
 
-        self.last_refit = None
-        refit = data.get("last_refit")
-        if refit:
-            try:
-                timestamp = datetime.fromisoformat(str(refit))
-            except ValueError:
-                timestamp = None
-            if timestamp is not None and timestamp.tzinfo is not None:
-                self.last_refit = timestamp
+            refit = data.get("last_refit")
+            if refit:
+                try:
+                    timestamp = datetime.fromisoformat(str(refit))
+                except ValueError:
+                    timestamp = None
+                if timestamp is not None and timestamp.tzinfo is not None:
+                    self.last_refit = timestamp
 
     def reset_runtime(self) -> None:
         """Reset live inputs and predictions, keeping learned calibration."""
         self.raw = None
         self.charging = None
         self.inferred_charging = False
-        self.load = 0.0
-        self.find = 0.0
-        self.signal = None
+        self.influence_values = {key: 0.0 for key in self.influences}
         self.s = None
         self.last_time = None
         self._clear_post100()
         self.zero_origin_raw = None
-        self.pending = [0.0, 0.0, 0.0, 0.0]
+        self.pending = [0.0] * (1 + len(self.influences))
         self.pending_dt = 0.0
         self.pending_valid = False
         self._clear_charge_session()
@@ -343,8 +329,8 @@ class BatteryEstimator:
         if not self.is_charging():
             if self.pending_valid:
                 feature = self.rate_feature(hours)
-                for i in range(4):
-                    self.pending[i] += feature[i]
+                for i, value in enumerate(feature):
+                    self.pending[i] += value
                 self.pending_dt += hours
             rate = self.discharge_rate()
             self.s = max(0.0, self.s - rate * hours)
@@ -479,22 +465,11 @@ class BatteryEstimator:
         self.plateau_candidate = False
         self.plateau_energy = 0.0
 
-    def set_activity(
-        self,
-        now: datetime,
-        *,
-        load: float | None = None,
-        find: bool | None = None,
-        signal: float | None = None,
-    ) -> None:
-        """Set tracking load (0..1), find-my-dog flag and/or signal strength."""
+    def set_influence(self, key: str, value: float, now: datetime) -> None:
+        """Set one configured discharge influence to 0..1."""
         self._advance(now)
-        if load is not None:
-            self.load = clamp(float(load), 0.0, 1.0)
-        if find is not None:
-            self.find = 1.0 if find else 0.0
-        if signal is not None:
-            self.signal = max(0.0, float(signal))
+        if key in self.influence_values:
+            self.influence_values[key] = clamp(float(value), 0.0, 1.0)
 
     def set_raw(self, raw: float | None, now: datetime) -> None:
         """Feed a new raw battery reading (percent) and anchor the estimate."""
@@ -643,7 +618,7 @@ class BatteryEstimator:
     # Anchoring helpers
     # ------------------------------------------------------------------
     def _reset_pending(self, *, valid: bool) -> None:
-        self.pending = [0.0, 0.0, 0.0, 0.0]
+        self.pending = [0.0] * (1 + len(self.influences))
         self.pending_dt = 0.0
         self.pending_valid = valid
 
@@ -740,34 +715,37 @@ class BatteryEstimator:
             )
             weights.append(0.5 ** (age_days / self.half_life_days))
 
-        rates = list(self.rates)
+        count = 1 + len(self.influences)
+        rates = [self.base_rate] + [
+            self.influence_rates[key] for key in self.influences
+        ]
+        priors = [self.base_prior] + [
+            self.influence_priors[key] for key in self.influences
+        ]
         for _ in range(20):
-            numerator = [0.0, 0.0, 0.0, 0.0]
-            denominator = [0.0, 0.0, 0.0, 0.0]
+            numerator = [0.0] * count
+            denominator = [0.0] * count
             for weight, (_timestamp, feature, drop) in zip(weights, obs):
+                if len(feature) != count:
+                    continue
                 predicted = sum(a * b for a, b in zip(rates, feature))
                 if predicted <= 1e-9:
                     predicted = 1e-9
-                for j in range(4):
+                for j in range(count):
                     numerator[j] += weight * drop * (rates[j] * feature[j] / predicted)
                     denominator[j] += weight * feature[j]
-            for j in range(4):
-                prior_hours = self.prior_hours[j]
-                denom = denominator[j] + prior_hours
+            for j in range(count):
+                denom = denominator[j] + PRIOR_HOURS
                 if denom > 0:
                     rates[j] = max(
                         0.0,
-                        (numerator[j] + prior_hours * self.priors[j]) / denom,
+                        (numerator[j] + PRIOR_HOURS * priors[j]) / denom,
                     )
             rates[0] = max(0.02, rates[0])
-            rates[1] = max(0.02, rates[1])
 
-        self.rates = [
-            clamp(rates[0], 0.02, 5.0),
-            clamp(rates[1], 0.02, 5.0),
-            clamp(rates[2], 0.0, 50.0),
-            clamp(rates[3], 0.0, 30.0),
-        ]
+        self.base_rate = clamp(rates[0], 0.02, 5.0)
+        for index, key in enumerate(self.influences, start=1):
+            self.influence_rates[key] = clamp(rates[index], 0.0, 50.0)
         self.last_refit = now
 
     def _maybe_refit(self, now: datetime) -> None:

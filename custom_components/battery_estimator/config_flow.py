@@ -9,7 +9,7 @@ import voluptuous as vol
 from homeassistant import config_entries
 from homeassistant.config_entries import ConfigFlowResult
 from homeassistant.core import HomeAssistant, callback
-from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers import device_registry as dr, entity_registry as er
 from homeassistant.helpers.selector import (
     BooleanSelector,
     EntitySelector,
@@ -20,36 +20,30 @@ from homeassistant.helpers.selector import (
 )
 
 from .const import (
-    COMPANION_SUFFIXES,
+    CHARGING_SUFFIXES,
     CONF_BATTERY_ENTITY,
     CONF_CHARGING_ENTITY,
     CONF_HALF_LIFE_DAYS,
     CONF_IMPORT_HISTORY,
-    CONF_LIVE_TRACKING_ENTITY,
-    CONF_SIGNAL_ENTITY,
-    CONF_TRACKING_MODE_ENTITY,
-    CONF_TRACKING_STATUS_ENTITY,
+    CONF_INFLUENCING_ENTITIES,
     CONF_UPDATE_INTERVAL,
-    CONF_USE_FIND,
-    CONF_USE_SIGNAL,
     DEFAULT_HALF_LIFE_DAYS,
     DEFAULT_IMPORT_HISTORY,
     DEFAULT_UPDATE_INTERVAL,
-    DEFAULT_USE_FIND,
-    DEFAULT_USE_SIGNAL,
     DOMAIN,
+    LEGACY_SIGNAL_KEY,
+    LEGACY_TRACKING_KEYS,
+    LEGACY_USE_SIGNAL_KEY,
     MAX_UPDATE_INTERVAL,
     MIN_UPDATE_INTERVAL,
+    PHONE_HOME_CADENCE_SUFFIXES,
+    SIGNAL_STRENGTH_SUFFIXES,
+    TRACKING_MODE_SUFFIXES,
+    TRACKING_STATUS_SUFFIXES,
 )
-
-COMPANION_KEYS = tuple(COMPANION_SUFFIXES)
 
 PREFERRED_DOMAINS = {
     CONF_CHARGING_ENTITY: ("binary_sensor", "sensor"),
-    CONF_TRACKING_STATUS_ENTITY: ("sensor", "binary_sensor"),
-    CONF_TRACKING_MODE_ENTITY: ("sensor", "select"),
-    CONF_LIVE_TRACKING_ENTITY: ("binary_sensor", "sensor"),
-    CONF_SIGNAL_ENTITY: ("sensor",),
 }
 
 
@@ -70,11 +64,79 @@ def _prefix_from_battery(battery_entity: str) -> str:
     return object_id
 
 
+def _match_entity(
+    candidates: list[str],
+    suffixes: tuple[str, ...],
+    preferred_domains: tuple[str, ...] = (),
+) -> str | None:
+    matches: list[tuple[int, int, str]] = []
+    for entity_id in set(candidates):
+        domain = entity_id.split(".", 1)[0]
+        object_id = _object_id(entity_id)
+        for index, suffix in enumerate(suffixes):
+            if object_id == suffix or object_id.endswith("_" + suffix):
+                domain_rank = (
+                    preferred_domains.index(domain)
+                    if domain in preferred_domains
+                    else len(preferred_domains)
+                )
+                matches.append((domain_rank, index, entity_id))
+                break
+    matches.sort()
+    return matches[0][2] if matches else None
+
+
+def _is_pitpat_tracker(
+    hass: HomeAssistant, battery_entity: str, candidates: list[str]
+) -> bool:
+    """Return True when the source device or entity names look like PitPat."""
+    ent_reg = er.async_get(hass)
+    battery_entry = ent_reg.async_get(battery_entity)
+    if battery_entry is not None and battery_entry.device_id:
+        device = dr.async_get(hass).async_get(battery_entry.device_id)
+        if device is not None:
+            manufacturer = str(getattr(device, "manufacturer", "") or "").lower()
+            if "pitpat" in manufacturer:
+                return True
+            for identifier in getattr(device, "identifiers", ()) or ():
+                try:
+                    identifier_domain = str(identifier[0]).lower()
+                except (IndexError, TypeError):
+                    continue
+                if "pitpat" in identifier_domain:
+                    return True
+            return False
+    # Fallback for setups without a device registry: these names are specific
+    # to PitPat integrations.
+    pitpat_names = (
+        "live_tracking_status",
+        "live_tracking_mode",
+        "phone_home_cadence",
+        "gps_mode",
+    )
+    return any(_object_id(entity).endswith(pitpat_names) for entity in candidates)
+
+
+@callback
+def legacy_influences(config: dict[str, Any]) -> list[str]:
+    """Map the old fixed companion fields to the new influence list."""
+    tracking = next(
+        (config.get(key) for key in LEGACY_TRACKING_KEYS if config.get(key)),
+        None,
+    )
+    signal = (
+        config.get(LEGACY_SIGNAL_KEY)
+        if config.get(LEGACY_USE_SIGNAL_KEY, True)
+        else None
+    )
+    return [entity for entity in (tracking, signal) if entity]
+
+
 @callback
 def discover_companions(
     hass: HomeAssistant, battery_entity: str
-) -> dict[str, str | None]:
-    """Find companion entities on the same device (or with matching suffixes)."""
+) -> dict[str, Any]:
+    """Find the charging sensor and default discharge sensors."""
     ent_reg = er.async_get(hass)
     battery_entry = ent_reg.async_get(battery_entity)
     candidates: list[str] = []
@@ -96,24 +158,50 @@ def discover_companions(
             if prefix and (object_id.startswith(prefix + "_") or object_id == prefix):
                 candidates.append(entity_id)
 
-    found: dict[str, str | None] = {}
-    for key in COMPANION_KEYS:
-        suffixes = COMPANION_SUFFIXES[key]
-        preferred = PREFERRED_DOMAINS.get(key, ())
-        matches: list[tuple[int, int, str]] = []
-        for entity_id in set(candidates):
-            domain = entity_id.split(".", 1)[0]
-            object_id = _object_id(entity_id)
-            for index, suffix in enumerate(suffixes):
-                if object_id == suffix or object_id.endswith("_" + suffix):
-                    domain_rank = (
-                        preferred.index(domain) if domain in preferred else len(preferred)
-                    )
-                    matches.append((domain_rank, index, entity_id))
-                    break
-        matches.sort()
-        found[key] = matches[0][2] if matches else None
-    return found
+    charging = _match_entity(
+        candidates,
+        CHARGING_SUFFIXES,
+        PREFERRED_DOMAINS[CONF_CHARGING_ENTITY],
+    )
+    influences: list[str] = []
+    if _is_pitpat_tracker(hass, battery_entity, candidates):
+        tracking = _match_entity(
+            candidates,
+            TRACKING_STATUS_SUFFIXES,
+            ("sensor", "binary_sensor"),
+        ) or _match_entity(
+            candidates,
+            TRACKING_MODE_SUFFIXES,
+            ("sensor", "select"),
+        )
+        cadence = _match_entity(
+            candidates,
+            PHONE_HOME_CADENCE_SUFFIXES,
+            ("select", "sensor"),
+        )
+        signal = _match_entity(candidates, SIGNAL_STRENGTH_SUFFIXES, ("sensor",))
+        influences = [
+            entity for entity in (tracking, cadence, signal) if entity
+        ]
+
+    return {
+        CONF_CHARGING_ENTITY: charging,
+        CONF_INFLUENCING_ENTITIES: influences,
+    }
+
+
+def _current_influences(config_entry: config_entries.ConfigEntry) -> list[str]:
+    options = config_entry.options
+    data = config_entry.data
+    if CONF_INFLUENCING_ENTITIES in options:
+        value = options[CONF_INFLUENCING_ENTITIES]
+    elif CONF_INFLUENCING_ENTITIES in data:
+        value = data[CONF_INFLUENCING_ENTITIES]
+    else:
+        value = legacy_influences({**data, **options})
+    if isinstance(value, str):
+        return [value] if value else []
+    return [str(entity) for entity in (value or []) if entity]
 
 
 class BatteryEstimatorConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
@@ -123,7 +211,7 @@ class BatteryEstimatorConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
     def __init__(self) -> None:
         self._battery_entity: str | None = None
-        self._suggested: dict[str, str | None] = {}
+        self._suggested: dict[str, Any] = {}
 
     async def async_step_user(
         self, user_input: dict[str, Any] | None = None
@@ -148,7 +236,7 @@ class BatteryEstimatorConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     async def async_step_companions(
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
-        """Confirm optional tracking/charging/signal entities."""
+        """Choose the charging sensor and discharge-influence sensors."""
         assert self._battery_entity is not None
         if user_input is not None:
             data: dict[str, Any] = {
@@ -157,23 +245,45 @@ class BatteryEstimatorConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                     user_input.get(CONF_IMPORT_HISTORY, DEFAULT_IMPORT_HISTORY)
                 ),
             }
-            for key in COMPANION_KEYS:
-                value = user_input.get(key)
-                if value:
-                    data[key] = value
+            charging = user_input.get(CONF_CHARGING_ENTITY)
+            if charging:
+                data[CONF_CHARGING_ENTITY] = charging
+            influences = user_input.get(CONF_INFLUENCING_ENTITIES) or []
+            if isinstance(influences, str):
+                influences = [influences]
+            if influences:
+                data[CONF_INFLUENCING_ENTITIES] = [
+                    str(entity) for entity in influences if entity
+                ]
             state = self.hass.states.get(self._battery_entity)
             title = state.name if state is not None else self._battery_entity
             return self.async_create_entry(title=str(title), data=data)
 
         fields: dict[Any, Any] = {}
-        for key in COMPANION_KEYS:
-            suggested = self._suggested.get(key)
-            if suggested:
-                fields[
-                    vol.Optional(key, description={"suggested_value": suggested})
-                ] = EntitySelector(EntitySelectorConfig())
-            else:
-                fields[vol.Optional(key)] = EntitySelector(EntitySelectorConfig())
+        suggested_charging = self._suggested.get(CONF_CHARGING_ENTITY)
+        if suggested_charging:
+            fields[
+                vol.Optional(
+                    CONF_CHARGING_ENTITY,
+                    description={"suggested_value": suggested_charging},
+                )
+            ] = EntitySelector(EntitySelectorConfig())
+        else:
+            fields[vol.Optional(CONF_CHARGING_ENTITY)] = EntitySelector(
+                EntitySelectorConfig()
+            )
+        suggested_influences = self._suggested.get(CONF_INFLUENCING_ENTITIES) or []
+        if suggested_influences:
+            fields[
+                vol.Optional(
+                    CONF_INFLUENCING_ENTITIES,
+                    description={"suggested_value": suggested_influences},
+                )
+            ] = EntitySelector(EntitySelectorConfig(multiple=True))
+        else:
+            fields[vol.Optional(CONF_INFLUENCING_ENTITIES)] = EntitySelector(
+                EntitySelectorConfig(multiple=True)
+            )
         fields[
             vol.Optional(CONF_IMPORT_HISTORY, default=DEFAULT_IMPORT_HISTORY)
         ] = BooleanSelector()
@@ -194,53 +304,64 @@ class BatteryEstimatorConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
 
 class BatteryEstimatorOptionsFlow(config_entries.OptionsFlow):
-    """Tune update interval and learning options."""
+    """Tune update interval, discharge sensors and learning options."""
 
     async def async_step_init(
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
+        current_influences = _current_influences(self.config_entry)
         if user_input is not None:
-            return self.async_create_entry(title="", data=user_input)
+            data = dict(user_input)
+            influences = data.get(CONF_INFLUENCING_ENTITIES) or []
+            if isinstance(influences, str):
+                influences = [influences]
+            data[CONF_INFLUENCING_ENTITIES] = [
+                str(entity) for entity in influences if entity
+            ]
+            return self.async_create_entry(title="", data=data)
 
         options = self.config_entry.options
-        schema = vol.Schema(
-            {
-                vol.Optional(
-                    CONF_UPDATE_INTERVAL,
-                    default=int(
-                        options.get(CONF_UPDATE_INTERVAL, DEFAULT_UPDATE_INTERVAL)
-                    ),
-                ): NumberSelector(
-                    NumberSelectorConfig(
-                        min=MIN_UPDATE_INTERVAL,
-                        max=MAX_UPDATE_INTERVAL,
-                        step=10,
-                        unit_of_measurement="seconds",
-                        mode=NumberSelectorMode.BOX,
-                    )
+        fields: dict[Any, Any] = {
+            vol.Optional(
+                CONF_UPDATE_INTERVAL,
+                default=int(
+                    options.get(CONF_UPDATE_INTERVAL, DEFAULT_UPDATE_INTERVAL)
                 ),
-                vol.Optional(
-                    CONF_USE_SIGNAL,
-                    default=bool(options.get(CONF_USE_SIGNAL, DEFAULT_USE_SIGNAL)),
-                ): BooleanSelector(),
-                vol.Optional(
-                    CONF_USE_FIND,
-                    default=bool(options.get(CONF_USE_FIND, DEFAULT_USE_FIND)),
-                ): BooleanSelector(),
-                vol.Optional(
-                    CONF_HALF_LIFE_DAYS,
-                    default=float(
-                        options.get(CONF_HALF_LIFE_DAYS, DEFAULT_HALF_LIFE_DAYS)
-                    ),
-                ): NumberSelector(
-                    NumberSelectorConfig(
-                        min=1,
-                        max=60,
-                        step=1,
-                        unit_of_measurement="days",
-                        mode=NumberSelectorMode.BOX,
-                    )
+            ): NumberSelector(
+                NumberSelectorConfig(
+                    min=MIN_UPDATE_INTERVAL,
+                    max=MAX_UPDATE_INTERVAL,
+                    step=10,
+                    unit_of_measurement="seconds",
+                    mode=NumberSelectorMode.BOX,
+                )
+            ),
+            vol.Optional(
+                CONF_HALF_LIFE_DAYS,
+                default=float(
+                    options.get(CONF_HALF_LIFE_DAYS, DEFAULT_HALF_LIFE_DAYS)
                 ),
-            }
+            ): NumberSelector(
+                NumberSelectorConfig(
+                    min=1,
+                    max=60,
+                    step=1,
+                    unit_of_measurement="days",
+                    mode=NumberSelectorMode.BOX,
+                )
+            ),
+        }
+        if current_influences:
+            fields[
+                vol.Optional(
+                    CONF_INFLUENCING_ENTITIES,
+                    description={"suggested_value": current_influences},
+                )
+            ] = EntitySelector(EntitySelectorConfig(multiple=True))
+        else:
+            fields[vol.Optional(CONF_INFLUENCING_ENTITIES)] = EntitySelector(
+                EntitySelectorConfig(multiple=True)
+            )
+        return self.async_show_form(
+            step_id="init", data_schema=vol.Schema(fields)
         )
-        return self.async_show_form(step_id="init", data_schema=schema)

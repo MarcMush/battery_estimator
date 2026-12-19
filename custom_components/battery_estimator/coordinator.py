@@ -26,19 +26,15 @@ from .const import (
     CONF_CHARGING_ENTITY,
     CONF_HALF_LIFE_DAYS,
     CONF_IMPORT_HISTORY,
-    CONF_LIVE_TRACKING_ENTITY,
-    CONF_SIGNAL_ENTITY,
-    CONF_TRACKING_MODE_ENTITY,
-    CONF_TRACKING_STATUS_ENTITY,
+    CONF_INFLUENCING_ENTITIES,
     CONF_UPDATE_INTERVAL,
-    CONF_USE_FIND,
-    CONF_USE_SIGNAL,
     DEFAULT_HALF_LIFE_DAYS,
     DEFAULT_IMPORT_HISTORY,
     DEFAULT_UPDATE_INTERVAL,
-    DEFAULT_USE_FIND,
-    DEFAULT_USE_SIGNAL,
     DOMAIN,
+    LEGACY_SIGNAL_KEY,
+    LEGACY_TRACKING_KEYS,
+    LEGACY_USE_SIGNAL_KEY,
     MAX_IMPORT_DAYS,
     MAX_UPDATE_INTERVAL,
     MIN_UPDATE_INTERVAL,
@@ -48,6 +44,13 @@ from .const import (
 from .engine import BatteryEstimator, clamp
 
 _LOGGER = logging.getLogger(__name__)
+
+# Starting extra rates in percent points per hour. The daily fit replaces
+# these when the history has enough variation.
+TRACKING_PRIOR = 7.2
+CADENCE_PRIOR = 0.2
+SIGNAL_PRIOR = 0.3
+GENERIC_INFLUENCE_PRIOR = 0.5
 
 
 def _to_float(value: Any) -> float | None:
@@ -71,43 +74,92 @@ def _is_truthy(value: Any) -> bool:
     )
 
 
-def map_tracking_load(value: Any) -> float:
-    """Map a tracking status/boolean state to a 0..1 load fraction.
+def _object_id(entity_id: str) -> str:
+    return entity_id.split(".", 1)[-1]
 
-    0 = idle, 0.25 = waiting for connection, 0.75 = listening for satellites,
-    1 = live tracking.
+
+def normalize_signal(value: float | None) -> float | None:
+    """Normalize signal strength to 0..100.
+
+    Accepts 0..100 percentages, 0..4/5 bars, or negative dBm-like values.
     """
     if value is None:
+        return None
+    if value < 0:
+        # Rough dBm mapping: -120 dBm -> 0, -50 dBm -> 100.
+        return clamp((value + 120.0) / 70.0 * 100.0, 0.0, 100.0)
+    if value <= 5.0:
+        return clamp(value * 25.0, 0.0, 100.0)
+    return clamp(value, 0.0, 100.0)
+
+
+def influence_prior(entity_id: str) -> float:
+    """Return the starting extra discharge rate for one selected sensor."""
+    object_id = _object_id(entity_id)
+    if "signal" in object_id:
+        return SIGNAL_PRIOR
+    if "cadence" in object_id or object_id.endswith("gps_mode"):
+        return CADENCE_PRIOR
+    if "track" in object_id or "live" in object_id:
+        return TRACKING_PRIOR
+    return GENERIC_INFLUENCE_PRIOR
+
+
+def map_influence_state(entity_id: str, state: Any) -> float | None:
+    """Map a selected sensor state to an influence value from 0 to 1.
+
+    Known tracking labels use a load level; phone home cadence uses Economy,
+    Standard and Urgent levels; signal strength uses the 40..60 range. Other
+    sensors count as 1 when on or above zero, and 0 when off or idle.
+    """
+    if state is None:
+        return None
+    text = str(state).strip().lower()
+    if text in ("", "unavailable", "unknown"):
+        return None
+    if text in ("economy", "eco"):
         return 0.0
-    text = str(value).strip().lower()
-    if text in ("", "none", "off", "false", "idle", "not tracking", "not_tracking"):
-        return 0.0
-    if text in ("on", "true"):
+    if text == "standard":
+        return 0.5
+    if text == "urgent":
         return 1.0
-    if "not track" in text or "idle" in text or text.endswith(" off"):
+    if (
+        "not track" in text
+        or "idle" in text
+        or text
+        in (
+            "off",
+            "none",
+            "false",
+            "no",
+            "0",
+            "0.0",
+            "disabled",
+            "standby",
+            "sleeping",
+            "not_home",
+            "closed",
+            "inactive",
+        )
+    ):
         return 0.0
     if "wait" in text:
         return 0.25
     if "listen" in text or "satellite" in text:
         return 0.75
-    if "track" in text or "live" in text or "walk" in text:
+    if "track" in text or "walk" in text or "find" in text or "live" in text:
         return 1.0
-    return 0.0
-
-
-def map_find_my_dog(value: Any) -> bool:
-    """Return True when a tracking mode means Find my dog."""
-    if value is None:
-        return False
-    return "find" in str(value).strip().lower()
-
-
-def map_mode_load(value: Any) -> float:
-    """Return 1.0 when a tracking mode is active (Walk, Find my dog...)."""
-    if value is None:
-        return 0.0
-    text = str(value).strip().lower()
-    if text in ("", "none", "off", "false", "idle", "not tracking", "unavailable", "unknown"):
+    value = _to_float(text)
+    if value is not None:
+        if "signal" in _object_id(entity_id):
+            signal = normalize_signal(value)
+            if signal is None:
+                return None
+            return clamp((signal - 40.0) / 20.0, 0.0, 1.0)
+        return 1.0 if value > 0 else 0.0
+    if text in ("on", "true", "yes", "home", "open", "active", "charging"):
+        return 1.0
+    if text in ("off", "false", "no", "closed", "not_home", "inactive"):
         return 0.0
     return 1.0
 
@@ -126,21 +178,6 @@ def _recorder_keep_days(hass: HomeAssistant) -> int | None:
     return keep_days if keep_days > 0 else None
 
 
-def normalize_signal(value: float | None) -> float | None:
-    """Normalize signal strength to 0..100.
-
-    Accepts 0..100 percentages, 0..4/5 bars, or negative dBm-like values.
-    """
-    if value is None:
-        return None
-    if value < 0:
-        # Rough dBm mapping: -120 dBm -> 0, -50 dBm -> 100.
-        return clamp((value + 120.0) / 70.0 * 100.0, 0.0, 100.0)
-    if value <= 5.0:
-        return clamp(value * 25.0, 0.0, 100.0)
-    return clamp(value, 0.0, 100.0)
-
-
 class BatteryEstimatorController:
     """Drive one BatteryEstimator instance from Home Assistant state changes."""
 
@@ -149,29 +186,50 @@ class BatteryEstimatorController:
         self.entry = entry
         self.config: dict[str, Any] = {**entry.data, **entry.options}
         self.battery_entity: str = self.config[CONF_BATTERY_ENTITY]
-        self.charging_entity: str | None = self.config.get(CONF_CHARGING_ENTITY) or None
-        self.tracking_status_entity: str | None = (
-            self.config.get(CONF_TRACKING_STATUS_ENTITY) or None
+        self.charging_entity: str | None = (
+            self.config.get(CONF_CHARGING_ENTITY) or None
         )
-        self.tracking_mode_entity: str | None = (
-            self.config.get(CONF_TRACKING_MODE_ENTITY) or None
-        )
-        self.live_tracking_entity: str | None = (
-            self.config.get(CONF_LIVE_TRACKING_ENTITY) or None
-        )
-        self.signal_entity: str | None = self.config.get(CONF_SIGNAL_ENTITY) or None
-        self._source_entities = tuple(
-            entity
-            for entity in (
-                self.battery_entity,
-                self.charging_entity,
-                self.tracking_status_entity,
-                self.tracking_mode_entity,
-                self.live_tracking_entity,
-                self.signal_entity,
+
+        raw_influences = self.config.get(CONF_INFLUENCING_ENTITIES)
+        if raw_influences is None:
+            # Migrate the old fixed companion fields to one tracking sensor
+            # plus signal strength.
+            tracking = next(
+                (
+                    self.config.get(key)
+                    for key in LEGACY_TRACKING_KEYS
+                    if self.config.get(key)
+                ),
+                None,
             )
-            if entity
+            signal = (
+                self.config.get(LEGACY_SIGNAL_KEY)
+                if self.config.get(LEGACY_USE_SIGNAL_KEY, True)
+                else None
+            )
+            raw_influences = [entity for entity in (tracking, signal) if entity]
+        if isinstance(raw_influences, str):
+            raw_influences = [raw_influences]
+        self.influencing_entities = tuple(
+            dict.fromkeys(
+                str(entity) for entity in (raw_influences or []) if entity
+            )
         )
+        self._source_entities = tuple(
+            dict.fromkeys(
+                entity
+                for entity in (
+                    self.battery_entity,
+                    self.charging_entity,
+                    *self.influencing_entities,
+                )
+                if entity
+            )
+        )
+        self._influence_priors = {
+            entity: influence_prior(entity)
+            for entity in self.influencing_entities
+        }
 
         self.update_interval_seconds = int(
             clamp(
@@ -186,8 +244,8 @@ class BatteryEstimatorController:
             self.config.get(CONF_HALF_LIFE_DAYS, DEFAULT_HALF_LIFE_DAYS)
         )
         self.estimator = BatteryEstimator(
-            use_signal=bool(self.config.get(CONF_USE_SIGNAL, DEFAULT_USE_SIGNAL)),
-            use_find=bool(self.config.get(CONF_USE_FIND, DEFAULT_USE_FIND)),
+            influences=self.influencing_entities,
+            influence_priors=self._influence_priors,
             half_life_days=self.half_life_days,
         )
 
@@ -208,9 +266,19 @@ class BatteryEstimatorController:
     async def async_setup(self) -> None:
         """Load state, optionally import history, then attach listeners."""
         stored = await self._store.async_load()
+        import_enabled = bool(
+            self.config.get(CONF_IMPORT_HISTORY, DEFAULT_IMPORT_HISTORY)
+        )
         if isinstance(stored, dict):
+            model_changed = stored.get("influences") != list(
+                self.influencing_entities
+            )
             self.estimator.restore_state(stored)
-        elif bool(self.config.get(CONF_IMPORT_HISTORY, DEFAULT_IMPORT_HISTORY)):
+            if model_changed and import_enabled:
+                # Keep learned calibration, but seed the new discharge model
+                # from available Recorder history.
+                await self._async_import_history(MAX_IMPORT_DAYS, rates_only=True)
+        elif import_enabled:
             await self._async_import_history(MAX_IMPORT_DAYS)
 
         now = dt_util.utcnow()
@@ -257,29 +325,13 @@ class BatteryEstimatorController:
         self.last_anchor = None
 
         # Activity inputs first, then charging, then the battery reading.
-        if self.signal_entity:
-            state = self.hass.states.get(self.signal_entity)
-            signal = normalize_signal(_to_float(state.state) if state else None)
-            if signal is not None:
-                est.signal = signal
-
-        if self.tracking_status_entity:
-            state = self.hass.states.get(self.tracking_status_entity)
-            if state and state.state not in ("unavailable", "unknown", ""):
-                est.load = map_tracking_load(state.state)
-        elif self.live_tracking_entity:
-            state = self.hass.states.get(self.live_tracking_entity)
-            if state and state.state not in ("unavailable", "unknown", ""):
-                est.load = 1.0 if _is_truthy(state.state) else 0.0
-        elif self.tracking_mode_entity:
-            state = self.hass.states.get(self.tracking_mode_entity)
-            if state and state.state not in ("unavailable", "unknown", ""):
-                est.load = map_mode_load(state.state)
-
-        if self.tracking_mode_entity:
-            state = self.hass.states.get(self.tracking_mode_entity)
-            if state and state.state not in ("unavailable", "unknown", ""):
-                est.find = 1.0 if map_find_my_dog(state.state) else 0.0
+        for entity_id in self.influencing_entities:
+            state = self.hass.states.get(entity_id)
+            value = map_influence_state(
+                entity_id, state.state if state is not None else None
+            )
+            if value is not None:
+                est.set_influence(entity_id, value, now)
 
         if self.charging_entity:
             state = self.hass.states.get(self.charging_entity)
@@ -344,30 +396,14 @@ class BatteryEstimatorController:
                 return False
             est.set_raw(value, timestamp)
             return True
-        if entity_id == self.charging_entity:
+        if self.charging_entity and entity_id == self.charging_entity:
             est.set_charging(_is_truthy(state), timestamp)
             return True
-        if entity_id == self.tracking_status_entity:
-            est.set_activity(timestamp, load=map_tracking_load(state))
-            return True
-        if entity_id == self.tracking_mode_entity:
-            updates: dict[str, Any] = {"find": map_find_my_dog(state)}
-            if not self.tracking_status_entity and not self.live_tracking_entity:
-                updates["load"] = map_mode_load(state)
-            est.set_activity(timestamp, **updates)
-            return True
-        if entity_id == self.live_tracking_entity:
-            if not self.tracking_status_entity:
-                est.set_activity(
-                    timestamp, load=1.0 if _is_truthy(state) else 0.0
-                )
-                return True
-            return False
-        if entity_id == self.signal_entity:
-            signal = normalize_signal(_to_float(state))
-            if signal is None:
+        if entity_id in self.influencing_entities:
+            value = map_influence_state(entity_id, state)
+            if value is None:
                 return False
-            est.set_activity(timestamp, signal=signal)
+            est.set_influence(entity_id, value, timestamp)
             return True
         return False
 
@@ -382,7 +418,9 @@ class BatteryEstimatorController:
     # ------------------------------------------------------------------
     # Optional Recorder history import
     # ------------------------------------------------------------------
-    async def _async_import_history(self, days: int) -> None:
+    async def _async_import_history(
+        self, days: int, *, rates_only: bool = False
+    ) -> None:
         """Seed calibration and rates from recent Recorder history.
 
         Uses the public recorder.get_history action when it exists. Any
@@ -449,8 +487,8 @@ class BatteryEstimatorController:
             return
         events.sort(key=lambda item: (item[0], item[1]))
         temp = BatteryEstimator(
-            use_signal=bool(self.config.get(CONF_USE_SIGNAL, DEFAULT_USE_SIGNAL)),
-            use_find=bool(self.config.get(CONF_USE_FIND, DEFAULT_USE_FIND)),
+            influences=self.influencing_entities,
+            influence_priors=self._influence_priors,
             half_life_days=self.half_life_days,
         )
         last_seen: dict[str, str] = {}
@@ -468,7 +506,17 @@ class BatteryEstimatorController:
             return
 
         est = self.estimator
-        est.restore_state(temp.export_state())
+        if rates_only:
+            est.base_rate = temp.base_rate
+            est.influence_rates = dict(temp.influence_rates)
+            est.observations = list(temp.observations)
+            est.last_refit = temp.last_refit
+        else:
+            est.restore_state(temp.export_state())
+        learned = {"base": round(est.base_rate, 3)}
+        learned.update(
+            {entity: round(est.influence_rates[entity], 3) for entity in est.influences}
+        )
         _LOGGER.info(
             "Imported %s history events: min_raw=%.2f top_reserve=%.2f "
             "post100=%.1fh rates=%s",
@@ -476,7 +524,7 @@ class BatteryEstimatorController:
             est.min_raw,
             est.top_reserve,
             est.post100_hours,
-            [round(r, 3) for r in est.rates],
+            learned,
         )
 
     # ------------------------------------------------------------------
@@ -513,18 +561,17 @@ class BatteryEstimatorController:
             "charge_speed_factor": round(est.session_charge_factor, 2),
             "learned_post100_hours": round(est.post100_hours, 2),
             "raw_step": round(est.step, 4),
-            "learned_rates_per_hour": {
-                "idle_low_signal": round(est.rates[0], 3),
-                "idle_high_signal": round(est.rates[1], 3),
-                "tracking_extra": round(est.rates[2], 3),
-                "find_my_dog_extra": round(est.rates[3], 3),
-                "charging": round(est.r_charge, 3),
+            "learned_base_rate_per_hour": round(est.base_rate, 3),
+            "learned_influence_rates_per_hour": {
+                entity: round(est.influence_rates[entity], 3)
+                for entity in est.influences
+            },
+            "influence_values": {
+                entity: round(est.influence_values[entity], 2)
+                for entity in est.influences
             },
             "current_discharge_rate_per_hour": snapshot["rate_now"],
             "current_charge_rate_per_hour": round(est.r_charge, 2),
-            "tracking_load": snapshot["load"],
-            "find_my_dog": snapshot["find"],
-            "signal_strength": snapshot["signal"],
             "charging": snapshot["charging"],
             "observations": snapshot["observations"],
             "shutdown_samples": snapshot["shutdown_samples"],
