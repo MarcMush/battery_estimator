@@ -552,6 +552,76 @@ class ControllerTests(unittest.TestCase):
             (NOW - timedelta(days=30)).isoformat(),
         )
 
+    def test_empty_saved_calibration_reimports_history(self) -> None:
+        hass = make_hass()
+        hass.states.set(BATTERY, "48")
+        hass.services.has_history = True
+        hass.recorder_instance.keep_days = 10
+
+        def iso(delta_hours: float) -> str:
+            return (NOW + timedelta(hours=delta_hours)).isoformat()
+
+        hass.services.history_response = {
+            "history": {
+                BATTERY: [
+                    {"start": iso(-3), "state": "60"},
+                    {"start": iso(-2), "state": "20"},
+                    {"start": iso(-1), "state": "0"},
+                ],
+                CHARGING: [{"start": iso(-4), "state": "off"}],
+                STATUS: [{"start": iso(-4), "state": "Not tracking"}],
+                CADENCE: [{"start": iso(-4), "state": "Urgent"}],
+                SIGNAL: [{"start": iso(-4), "state": "20"}],
+            }
+        }
+        FakeStore.saved["battery_estimator.state.entry1"] = {
+            "min_raw": 0.0,
+            "top_reserve": 0.0,
+            "post100_hours": 6.0,
+            "step": 1.0,
+            "r_charge": 23.0,
+            "influences": [STATUS, CADENCE, SIGNAL],
+            "base_rate": 0.3,
+            "influence_rates": {
+                STATUS: 7.2,
+                CADENCE: 0.2,
+                SIGNAL: 0.3,
+            },
+            "shutdowns": [],
+            "observations": [],
+            "last_refit": None,
+        }
+        controller = BatteryEstimatorController(hass, make_entry(import_history=True))
+        asyncio.run(controller.async_setup())
+        self.assertAlmostEqual(controller.min_level, 20.0, places=6)
+        self.assertEqual(len(hass.services.calls), 2)
+
+    def test_learned_calibration_skips_history_on_same_model(self) -> None:
+        hass = make_hass()
+        hass.services.has_history = True
+        FakeStore.saved["battery_estimator.state.entry1"] = {
+            "min_raw": 17.35,
+            "top_reserve": 4.49,
+            "post100_hours": 6.0,
+            "step": 1.0,
+            "r_charge": 23.0,
+            "influences": [STATUS, CADENCE, SIGNAL],
+            "base_rate": 0.3,
+            "influence_rates": {
+                STATUS: 7.2,
+                CADENCE: 0.2,
+                SIGNAL: 0.3,
+            },
+            "shutdowns": [17.35],
+            "observations": [],
+            "last_refit": None,
+        }
+        controller = BatteryEstimatorController(hass, make_entry(import_history=True))
+        asyncio.run(controller.async_setup())
+        self.assertEqual(controller.min_level, 17.35)
+        self.assertEqual(controller.max_level, 104.49)
+        self.assertEqual(hass.services.calls, [])
+
     def test_history_import_failure_is_not_fatal(self) -> None:
         class BrokenServices(FakeServices):
             def has_service(self, domain, service):

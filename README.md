@@ -29,7 +29,7 @@ A generic Home Assistant custom integration that corrects a coarse, load-depende
    - the **signal strength** sensor
 
    You do not need the separate tracking mode sensor or the live tracking binary sensor. Tracking status already covers Not tracking, Waiting for connection, Listening for satellites and Tracking/Live tracking. Leave those two sensors out unless you want them.
-6. Keep **Import recent Recorder history** enabled to learn calibration and rates immediately. The import uses up to the last 30 days, limited by your Recorder retention. Home Assistant keeps 10 days by default; set `purge_keep_days` to 30 (and restart Home Assistant) if you want a full 30-day import. This uses the public `recorder.get_history` action. If Recorder is unavailable or has less history, the integration still works and learns from the available data.
+6. Keep **Import recent Recorder history** enabled to learn calibration and rates immediately. The import uses up to the last 30 days, limited by your Recorder retention. Home Assistant keeps 10 days by default; set `purge_keep_days` to 30 (and restart Home Assistant) if you want a full 30-day import. This uses the public `recorder.get_history` action. If saved calibration is still empty, setup imports history again to fill it. If Recorder is unavailable or has less history, the integration still works and learns from the available data.
 
 ## Result
 
