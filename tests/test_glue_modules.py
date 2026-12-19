@@ -526,6 +526,8 @@ class FakeController:
         self.available = True
         self.percent = 72.34
         self.charging = False
+        self.min_level = 17.35
+        self.max_level = 104.49
         self.attributes = {"raw_level": 70.0}
         self.listeners = []
 
@@ -582,6 +584,51 @@ class SensorTests(unittest.TestCase):
         )
         self.assertEqual(
             device_info["identifiers"], {("battery_estimator", "entry9")}
+        )
+
+    def test_min_and_max_sensors(self) -> None:
+        hass = FakeHass(make_registry())
+        controller = FakeController()
+        device_info = sensor_module._device_info(
+            hass, types.SimpleNamespace(entry_id="entry1", title="Kafi"), controller
+        )
+        minimum = sensor_module.BatteryEstimatorMinSensor(controller, device_info)
+        maximum = sensor_module.BatteryEstimatorMaxSensor(controller, device_info)
+        self.assertEqual(minimum.unique_id, f"{BATTERY}_battery_estimate_min")
+        self.assertEqual(maximum.unique_id, f"{BATTERY}_battery_estimate_max")
+        self.assertEqual(minimum.native_value, 17.35)
+        self.assertEqual(maximum.native_value, 104.49)
+
+        asyncio.run(minimum.async_added_to_hass())
+        asyncio.run(maximum.async_added_to_hass())
+        controller.min_level = 16.0
+        controller.max_level = 105.0
+        for listener in list(controller.listeners):
+            listener()
+        self.assertEqual(minimum.writes, 1)
+        self.assertEqual(maximum.writes, 1)
+        self.assertEqual(minimum.native_value, 16.0)
+        self.assertEqual(maximum.native_value, 105.0)
+
+    def test_setup_adds_all_three_sensors(self) -> None:
+        hass = FakeHass(make_registry())
+        controller = FakeController()
+        hass.data = {"battery_estimator": {"entry1": controller}}
+        added = []
+        asyncio.run(
+            sensor_module.async_setup_entry(
+                hass,
+                types.SimpleNamespace(entry_id="entry1", title="Kafi"),
+                added.extend,
+            )
+        )
+        self.assertEqual(
+            [type(entity) for entity in added],
+            [
+                sensor_module.BatteryEstimatorSensor,
+                sensor_module.BatteryEstimatorMinSensor,
+                sensor_module.BatteryEstimatorMaxSensor,
+            ],
         )
 
 

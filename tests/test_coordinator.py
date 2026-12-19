@@ -340,8 +340,12 @@ class ControllerTests(unittest.TestCase):
         controller = BatteryEstimatorController(hass, make_entry())
         asyncio.run(controller.async_setup())
         # Simulate a previously learned hidden top reserve.
+        controller.estimator.min_raw = 17.35
         controller.estimator.top_reserve = 10.0
         controller.estimator.post100_hours = 6.0
+        self.assertEqual(controller.min_level, 17.35)
+        self.assertEqual(controller.max_level, 110.0)
+        self.assertEqual(controller.attributes["learned_max_raw_level"], 110.0)
 
         self.assertEqual(controller.estimator.influence_values[CADENCE], 1.0)
         urgent_rate = controller.estimator.discharge_rate()

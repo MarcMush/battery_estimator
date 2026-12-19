@@ -543,6 +543,16 @@ class BatteryEstimatorController:
         return self.estimator.is_charging()
 
     @property
+    def min_level(self) -> float:
+        """Raw battery level that means empty."""
+        return self.estimator.min_raw
+
+    @property
+    def max_level(self) -> float:
+        """Raw-equivalent battery level when truly full."""
+        return self.estimator.raw_max + self.estimator.top_reserve
+
+    @property
     def attributes(self) -> dict[str, Any]:
         est = self.estimator
         snapshot = est.snapshot()
@@ -553,6 +563,7 @@ class BatteryEstimatorController:
             "raw_level": round(est.raw, 2) if est.raw is not None else None,
             "extended_percent": ext,
             "learned_min_raw_level": round(est.min_raw, 2),
+            "learned_max_raw_level": round(est.raw_max + est.top_reserve, 2),
             "learned_top_reserve": round(est.top_reserve, 2),
             "max_extended_percent": max_extended,
             "charge_beyond_raw_full_hours": (

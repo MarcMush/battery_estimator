@@ -25,10 +25,16 @@ async def async_setup_entry(
     entry: ConfigEntry,
     async_add_entities: AddEntitiesCallback,
 ) -> None:
-    """Set up the estimated battery sensor."""
+    """Set up the estimated battery and calibration sensors."""
     controller: BatteryEstimatorController = hass.data[DOMAIN][entry.entry_id]
     device_info = _device_info(hass, entry, controller)
-    async_add_entities([BatteryEstimatorSensor(controller, device_info)])
+    async_add_entities(
+        [
+            BatteryEstimatorSensor(controller, device_info),
+            BatteryEstimatorMinSensor(controller, device_info),
+            BatteryEstimatorMaxSensor(controller, device_info),
+        ]
+    )
 
 
 def _device_info(
@@ -56,25 +62,25 @@ def _device_info(
     )
 
 
-class BatteryEstimatorSensor(SensorEntity):
-    """Corrected battery percentage."""
+class _BatteryEstimateEntity(SensorEntity):
+    """Shared controller listener for battery estimate entities."""
 
-    _attr_device_class = SensorDeviceClass.BATTERY
-    _attr_state_class = SensorStateClass.MEASUREMENT
-    _attr_native_unit_of_measurement = PERCENTAGE
-    _attr_suggested_display_precision = 1
     _attr_should_poll = False
     _attr_has_entity_name = False
-    _attr_name = "Estimated battery"
 
     def __init__(
         self,
         controller: BatteryEstimatorController,
         device_info: DeviceInfo,
+        *,
+        name: str,
+        unique_suffix: str = "",
     ) -> None:
         self._controller = controller
+        self._attr_name = name
         self._attr_unique_id = (
             f"{controller.config[CONF_BATTERY_ENTITY]}_battery_estimate"
+            f"{unique_suffix}"
         )
         self._attr_device_info = device_info
 
@@ -82,6 +88,26 @@ class BatteryEstimatorSensor(SensorEntity):
         """Subscribe to controller updates."""
         self.async_on_remove(
             self._controller.async_add_listener(self.async_write_ha_state)
+        )
+
+
+class BatteryEstimatorSensor(_BatteryEstimateEntity):
+    """Corrected battery percentage."""
+
+    _attr_device_class = SensorDeviceClass.BATTERY
+    _attr_state_class = SensorStateClass.MEASUREMENT
+    _attr_native_unit_of_measurement = PERCENTAGE
+    _attr_suggested_display_precision = 1
+
+    def __init__(
+        self,
+        controller: BatteryEstimatorController,
+        device_info: DeviceInfo,
+    ) -> None:
+        super().__init__(
+            controller,
+            device_info,
+            name="Estimated battery",
         )
 
     @property
@@ -110,3 +136,51 @@ class BatteryEstimatorSensor(SensorEntity):
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
         return self._controller.attributes
+
+
+class _BatteryEstimatorLimitSensor(_BatteryEstimateEntity):
+    """Learned raw battery limit in percent."""
+
+    _attr_state_class = SensorStateClass.MEASUREMENT
+    _attr_native_unit_of_measurement = PERCENTAGE
+    _attr_suggested_display_precision = 2
+
+
+class BatteryEstimatorMinSensor(_BatteryEstimatorLimitSensor):
+    """Raw level that means the battery is empty."""
+
+    def __init__(
+        self,
+        controller: BatteryEstimatorController,
+        device_info: DeviceInfo,
+    ) -> None:
+        super().__init__(
+            controller,
+            device_info,
+            name="Estimated battery minimum",
+            unique_suffix="_min",
+        )
+
+    @property
+    def native_value(self) -> float | None:
+        return round(self._controller.min_level, 2)
+
+
+class BatteryEstimatorMaxSensor(_BatteryEstimatorLimitSensor):
+    """Raw-equivalent level when the battery is truly full."""
+
+    def __init__(
+        self,
+        controller: BatteryEstimatorController,
+        device_info: DeviceInfo,
+    ) -> None:
+        super().__init__(
+            controller,
+            device_info,
+            name="Estimated battery maximum",
+            unique_suffix="_max",
+        )
+
+    @property
+    def native_value(self) -> float | None:
+        return round(self._controller.max_level, 2)
