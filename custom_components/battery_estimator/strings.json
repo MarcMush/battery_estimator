@@ -1,0 +1,41 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Battery Estimator",
+        "description": "Choose the coarse battery level sensor you want to correct. Companion sensors on the same device are found automatically in the next step.",
+        "data": {
+          "battery_entity": "Battery level sensor"
+        }
+      },
+      "companions": {
+        "title": "Companion sensors",
+        "description": "Optionally adjust the sensors used for {battery_entity}. Charging, tracking and signal strength improve the estimate. Leave a field empty to disable that input.",
+        "data": {
+          "charging_entity": "Charging sensor (optional)",
+          "tracking_status_entity": "Tracking status sensor (optional)",
+          "tracking_mode_entity": "Tracking mode sensor (optional)",
+          "live_tracking_entity": "Live tracking binary sensor (optional)",
+          "signal_entity": "Signal strength sensor (optional)",
+          "import_history": "Import the last 30 days from Recorder to learn calibration and rates"
+        }
+      }
+    },
+    "abort": {
+      "already_configured": "This battery sensor is already configured."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Battery Estimator options",
+        "data": {
+          "update_interval": "Update interval (seconds)",
+          "use_signal": "Use signal strength in the discharge model",
+          "use_find": "Learn a separate Find my dog discharge rate",
+          "half_life_days": "Recent-data half-life for rate recalculation (days)"
+        }
+      }
+    }
+  }
+}

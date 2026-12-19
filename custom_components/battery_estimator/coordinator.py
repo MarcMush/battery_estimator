@@ -1,0 +1,528 @@
+"""Home Assistant glue for the battery estimator.
+
+The controller listens to the configured source entities, feeds them into the
+pure-Python estimator, ticks the prediction once per update interval, and saves
+the learned calibration and rates in Home Assistant's storage.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from datetime import datetime, timedelta
+import logging
+from typing import Any
+
+from homeassistant.config_entries import ConfigEntry
+from homeassistant.core import Event, HomeAssistant, callback
+from homeassistant.helpers.event import (
+    async_track_state_change_event,
+    async_track_time_interval,
+)
+from homeassistant.helpers.storage import Store
+from homeassistant.util import dt as dt_util
+
+from .const import (
+    CONF_BATTERY_ENTITY,
+    CONF_CHARGING_ENTITY,
+    CONF_HALF_LIFE_DAYS,
+    CONF_IMPORT_HISTORY,
+    CONF_LIVE_TRACKING_ENTITY,
+    CONF_SIGNAL_ENTITY,
+    CONF_TRACKING_MODE_ENTITY,
+    CONF_TRACKING_STATUS_ENTITY,
+    CONF_UPDATE_INTERVAL,
+    CONF_USE_FIND,
+    CONF_USE_SIGNAL,
+    DEFAULT_HALF_LIFE_DAYS,
+    DEFAULT_IMPORT_DAYS,
+    DEFAULT_IMPORT_HISTORY,
+    DEFAULT_UPDATE_INTERVAL,
+    DEFAULT_USE_FIND,
+    DEFAULT_USE_SIGNAL,
+    DOMAIN,
+    MAX_UPDATE_INTERVAL,
+    MIN_UPDATE_INTERVAL,
+    STORAGE_KEY_PREFIX,
+    STORAGE_VERSION,
+)
+from .engine import BatteryEstimator, clamp
+
+_LOGGER = logging.getLogger(__name__)
+
+
+def _to_float(value: Any) -> float | None:
+    """Convert a Home Assistant state to float, or return None."""
+    if value is None:
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _is_truthy(value: Any) -> bool:
+    """Interpret common binary-sensor states."""
+    return str(value).strip().lower() in (
+        "on",
+        "true",
+        "charging",
+        "1",
+        "yes",
+    )
+
+
+def map_tracking_load(value: Any) -> float:
+    """Map a tracking status/boolean state to a 0..1 load fraction.
+
+    0 = idle, 0.25 = waiting for connection, 0.75 = listening for satellites,
+    1 = live tracking.
+    """
+    if value is None:
+        return 0.0
+    text = str(value).strip().lower()
+    if text in ("", "none", "off", "false", "idle", "not tracking", "not_tracking"):
+        return 0.0
+    if text in ("on", "true"):
+        return 1.0
+    if "not track" in text or "idle" in text or text.endswith(" off"):
+        return 0.0
+    if "wait" in text:
+        return 0.25
+    if "listen" in text or "satellite" in text:
+        return 0.75
+    if "track" in text or "live" in text or "walk" in text:
+        return 1.0
+    return 0.0
+
+
+def map_find_my_dog(value: Any) -> bool:
+    """Return True when a tracking mode means Find my dog."""
+    if value is None:
+        return False
+    return "find" in str(value).strip().lower()
+
+
+def map_mode_load(value: Any) -> float:
+    """Return 1.0 when a tracking mode is active (Walk, Find my dog...)."""
+    if value is None:
+        return 0.0
+    text = str(value).strip().lower()
+    if text in ("", "none", "off", "false", "idle", "not tracking", "unavailable", "unknown"):
+        return 0.0
+    return 1.0
+
+
+def normalize_signal(value: float | None) -> float | None:
+    """Normalize signal strength to 0..100.
+
+    Accepts 0..100 percentages, 0..4/5 bars, or negative dBm-like values.
+    """
+    if value is None:
+        return None
+    if value < 0:
+        # Rough dBm mapping: -120 dBm -> 0, -50 dBm -> 100.
+        return clamp((value + 120.0) / 70.0 * 100.0, 0.0, 100.0)
+    if value <= 5.0:
+        return clamp(value * 25.0, 0.0, 100.0)
+    return clamp(value, 0.0, 100.0)
+
+
+class BatteryEstimatorController:
+    """Drive one BatteryEstimator instance from Home Assistant state changes."""
+
+    def __init__(self, hass: HomeAssistant, entry: ConfigEntry) -> None:
+        self.hass = hass
+        self.entry = entry
+        self.config: dict[str, Any] = {**entry.data, **entry.options}
+        self.battery_entity: str = self.config[CONF_BATTERY_ENTITY]
+        self.charging_entity: str | None = self.config.get(CONF_CHARGING_ENTITY) or None
+        self.tracking_status_entity: str | None = (
+            self.config.get(CONF_TRACKING_STATUS_ENTITY) or None
+        )
+        self.tracking_mode_entity: str | None = (
+            self.config.get(CONF_TRACKING_MODE_ENTITY) or None
+        )
+        self.live_tracking_entity: str | None = (
+            self.config.get(CONF_LIVE_TRACKING_ENTITY) or None
+        )
+        self.signal_entity: str | None = self.config.get(CONF_SIGNAL_ENTITY) or None
+        self._source_entities = tuple(
+            entity
+            for entity in (
+                self.battery_entity,
+                self.charging_entity,
+                self.tracking_status_entity,
+                self.tracking_mode_entity,
+                self.live_tracking_entity,
+                self.signal_entity,
+            )
+            if entity
+        )
+
+        self.update_interval_seconds = int(
+            clamp(
+                float(
+                    self.config.get(CONF_UPDATE_INTERVAL, DEFAULT_UPDATE_INTERVAL)
+                ),
+                MIN_UPDATE_INTERVAL,
+                MAX_UPDATE_INTERVAL,
+            )
+        )
+        self.half_life_days = float(
+            self.config.get(CONF_HALF_LIFE_DAYS, DEFAULT_HALF_LIFE_DAYS)
+        )
+        self.estimator = BatteryEstimator(
+            use_signal=bool(self.config.get(CONF_USE_SIGNAL, DEFAULT_USE_SIGNAL)),
+            use_find=bool(self.config.get(CONF_USE_FIND, DEFAULT_USE_FIND)),
+            half_life_days=self.half_life_days,
+        )
+
+        self._store = Store(
+            hass, STORAGE_VERSION, f"{STORAGE_KEY_PREFIX}.{entry.entry_id}"
+        )
+        self._unsubs: list[Callable[[], None]] = []
+        self._listeners: list[Callable[[], None]] = []
+        self._tick_count = 0
+        self._save_every_ticks = max(
+            1, round(3600 / self.update_interval_seconds)
+        )
+        self.last_anchor: datetime | None = None
+
+    # ------------------------------------------------------------------
+    # Lifecycle
+    # ------------------------------------------------------------------
+    async def async_setup(self) -> None:
+        """Load state, optionally import history, then attach listeners."""
+        stored = await self._store.async_load()
+        if isinstance(stored, dict):
+            self.estimator.restore_state(stored)
+        elif bool(self.config.get(CONF_IMPORT_HISTORY, DEFAULT_IMPORT_HISTORY)):
+            await self._async_import_history(DEFAULT_IMPORT_DAYS)
+
+        now = dt_util.utcnow()
+        self._initialise_from_states(now)
+        self._attach_listeners()
+        self._notify()
+
+    async def async_shutdown(self) -> None:
+        """Detach listeners and flush learned state."""
+        for unsub in self._unsubs:
+            unsub()
+        self._unsubs.clear()
+        await self._store.async_save(self.estimator.export_state())
+
+    def async_add_listener(self, listener: Callable[[], None]) -> Callable[[], None]:
+        """Register a callback fired after the estimate changes."""
+        self._listeners.append(listener)
+
+        def _remove() -> None:
+            if listener in self._listeners:
+                self._listeners.remove(listener)
+
+        return _remove
+
+    def _notify(self) -> None:
+        for listener in list(self._listeners):
+            try:
+                listener()
+            except Exception:  # noqa: BLE001 - keep the model alive
+                _LOGGER.exception("Error notifying battery estimate listener")
+
+    def _schedule_save(self) -> None:
+        # Debounce writes: this keeps flash writes low on weak hardware while
+        # shutdown still flushes the exact state immediately.
+        self._store.async_delay_save(self.estimator.export_state, 300)
+
+    # ------------------------------------------------------------------
+    # State inputs
+    # ------------------------------------------------------------------
+    def _initialise_from_states(self, now: datetime) -> None:
+        """Reset live state and anchor to the current HA entity states."""
+        est = self.estimator
+        est.reset_runtime()
+        self.last_anchor = None
+
+        # Activity inputs first, then charging, then the battery reading.
+        if self.signal_entity:
+            state = self.hass.states.get(self.signal_entity)
+            signal = normalize_signal(_to_float(state.state) if state else None)
+            if signal is not None:
+                est.signal = signal
+
+        if self.tracking_status_entity:
+            state = self.hass.states.get(self.tracking_status_entity)
+            if state and state.state not in ("unavailable", "unknown", ""):
+                est.load = map_tracking_load(state.state)
+        elif self.live_tracking_entity:
+            state = self.hass.states.get(self.live_tracking_entity)
+            if state and state.state not in ("unavailable", "unknown", ""):
+                est.load = 1.0 if _is_truthy(state.state) else 0.0
+        elif self.tracking_mode_entity:
+            state = self.hass.states.get(self.tracking_mode_entity)
+            if state and state.state not in ("unavailable", "unknown", ""):
+                est.load = map_mode_load(state.state)
+
+        if self.tracking_mode_entity:
+            state = self.hass.states.get(self.tracking_mode_entity)
+            if state and state.state not in ("unavailable", "unknown", ""):
+                est.find = 1.0 if map_find_my_dog(state.state) else 0.0
+
+        if self.charging_entity:
+            state = self.hass.states.get(self.charging_entity)
+            if state and state.state not in ("unavailable", "unknown", ""):
+                est.set_charging(_is_truthy(state.state), now)
+
+        state = self.hass.states.get(self.battery_entity)
+        raw = _to_float(state.state) if state else None
+        if raw is not None:
+            est.set_raw(raw, now)
+            self.last_anchor = now
+        else:
+            # Keep the clock running even without a first battery value.
+            est.last_time = now
+
+    def _attach_listeners(self) -> None:
+        self._unsubs.append(
+            async_track_state_change_event(
+                self.hass, list(self._source_entities), self._async_state_changed
+            )
+        )
+        self._unsubs.append(
+            async_track_time_interval(
+                self.hass,
+                self._async_tick,
+                timedelta(seconds=self.update_interval_seconds),
+            )
+        )
+
+    @callback
+    def _async_state_changed(self, event: Event) -> None:
+        entity_id = event.data.get("entity_id")
+        old_state = event.data.get("old_state")
+        new_state = event.data.get("new_state")
+        if entity_id is None or new_state is None:
+            return
+        state = new_state.state
+        if state in ("unavailable", "unknown", ""):
+            return
+        if old_state is not None and old_state.state == state:
+            return
+        timestamp = event.time_fired or dt_util.utcnow()
+        if not self._apply_entity_state(self.estimator, entity_id, state, timestamp):
+            return
+        if entity_id == self.battery_entity:
+            self.last_anchor = timestamp
+        self._notify()
+        if entity_id in (self.battery_entity, self.charging_entity):
+            self._schedule_save()
+
+    def _apply_entity_state(
+        self,
+        est: BatteryEstimator,
+        entity_id: str,
+        state: str,
+        timestamp: datetime,
+    ) -> bool:
+        """Apply one entity state to an estimator."""
+        if entity_id == self.battery_entity:
+            value = _to_float(state)
+            if value is None:
+                return False
+            est.set_raw(value, timestamp)
+            return True
+        if entity_id == self.charging_entity:
+            est.set_charging(_is_truthy(state), timestamp)
+            return True
+        if entity_id == self.tracking_status_entity:
+            est.set_activity(timestamp, load=map_tracking_load(state))
+            return True
+        if entity_id == self.tracking_mode_entity:
+            updates: dict[str, Any] = {"find": map_find_my_dog(state)}
+            if not self.tracking_status_entity and not self.live_tracking_entity:
+                updates["load"] = map_mode_load(state)
+            est.set_activity(timestamp, **updates)
+            return True
+        if entity_id == self.live_tracking_entity:
+            if not self.tracking_status_entity:
+                est.set_activity(
+                    timestamp, load=1.0 if _is_truthy(state) else 0.0
+                )
+                return True
+            return False
+        if entity_id == self.signal_entity:
+            signal = normalize_signal(_to_float(state))
+            if signal is None:
+                return False
+            est.set_activity(timestamp, signal=signal)
+            return True
+        return False
+
+    @callback
+    def _async_tick(self, now: datetime) -> None:
+        self.estimator.tick(now or dt_util.utcnow())
+        self._tick_count += 1
+        self._notify()
+        if self._tick_count % self._save_every_ticks == 0:
+            self._schedule_save()
+
+    # ------------------------------------------------------------------
+    # Optional Recorder history import
+    # ------------------------------------------------------------------
+    async def _async_import_history(self, days: int) -> None:
+        """Seed calibration and rates from recent Recorder history.
+
+        Uses the public recorder.get_history action when it exists. Any
+        failure (older Home Assistant, no recorder, non-admin context) is
+        non-fatal: the estimator simply learns from live data instead.
+        """
+        if days <= 0 or not self.hass.services.has_service("recorder", "get_history"):
+            return
+        entities = list(self._source_entities)
+        if not entities:
+            return
+
+        end = dt_util.utcnow()
+        start = end - timedelta(days=days)
+        # Recorder limits each call to 1000 records per entity. Five-day
+        # windows stay well below that even with frequent battery reports.
+        window = timedelta(days=min(5, max(1, days)))
+        events: list[tuple[datetime, int, str, str]] = []
+
+        cursor = start
+        try:
+            while cursor < end:
+                window_end = min(end, cursor + window)
+                response = await self.hass.services.async_call(
+                    "recorder",
+                    "get_history",
+                    {
+                        "entity_id": entities,
+                        "start_time": cursor.isoformat(),
+                        "end_time": window_end.isoformat(),
+                        "allow_truncation": True,
+                    },
+                    blocking=True,
+                    return_response=True,
+                )
+                history = (response or {}).get("history", response or {})
+                for entity_id, segments in (history or {}).items():
+                    if entity_id not in entities:
+                        continue
+                    order = entities.index(entity_id)
+                    for segment in segments or []:
+                        start_value = segment.get("start")
+                        state_value = segment.get("state")
+                        if start_value is None or state_value is None:
+                            continue
+                        try:
+                            timestamp = datetime.fromisoformat(
+                                str(start_value).replace("Z", "+00:00")
+                            )
+                        except ValueError:
+                            continue
+                        events.append(
+                            (timestamp, order, entity_id, str(state_value))
+                        )
+                cursor = window_end
+        except Exception as err:  # noqa: BLE001 - optional feature
+            _LOGGER.debug("Could not import Recorder history: %s", err)
+            return
+
+        if not events:
+            return
+        events.sort(key=lambda item: (item[0], item[1]))
+        temp = BatteryEstimator(
+            use_signal=bool(self.config.get(CONF_USE_SIGNAL, DEFAULT_USE_SIGNAL)),
+            use_find=bool(self.config.get(CONF_USE_FIND, DEFAULT_USE_FIND)),
+            half_life_days=self.half_life_days,
+        )
+        last_seen: dict[str, str] = {}
+        try:
+            for timestamp, _order, entity_id, state in events:
+                if last_seen.get(entity_id) == state:
+                    continue
+                if state in ("unavailable", "unknown", ""):
+                    continue
+                if self._apply_entity_state(temp, entity_id, state, timestamp):
+                    last_seen[entity_id] = state
+            temp.refit_rates(end)
+        except Exception as err:  # noqa: BLE001 - optional feature
+            _LOGGER.debug("Recorder history replay failed: %s", err)
+            return
+
+        est = self.estimator
+        est.restore_state(temp.export_state())
+        _LOGGER.info(
+            "Imported %s history events: min_raw=%.2f top_reserve=%.2f "
+            "post100=%.1fh rates=%s",
+            len(events),
+            est.min_raw,
+            est.top_reserve,
+            est.post100_hours,
+            [round(r, 3) for r in est.rates],
+        )
+
+    # ------------------------------------------------------------------
+    # Entity data
+    # ------------------------------------------------------------------
+    @property
+    def available(self) -> bool:
+        return self.estimator.percent() is not None
+
+    @property
+    def percent(self) -> float | None:
+        return self.estimator.percent()
+
+    @property
+    def charging(self) -> bool:
+        return self.estimator.is_charging()
+
+    @property
+    def attributes(self) -> dict[str, Any]:
+        est = self.estimator
+        snapshot = est.snapshot()
+        pct = snapshot["percent"]
+        ext = snapshot["extended_percent"]
+        max_extended = round(100.0 * est.capacity / est.base_span, 1)
+        attrs: dict[str, Any] = {
+            "raw_level": round(est.raw, 2) if est.raw is not None else None,
+            "extended_percent": ext,
+            "learned_min_raw_level": round(est.min_raw, 2),
+            "learned_top_reserve": round(est.top_reserve, 2),
+            "max_extended_percent": max_extended,
+            "charge_beyond_raw_full_hours": (
+                round(est.post100_elapsed, 2) if est.post100_started else 0.0
+            ),
+            "charge_speed_factor": round(est.session_charge_factor, 2),
+            "learned_post100_hours": round(est.post100_hours, 2),
+            "raw_step": round(est.step, 4),
+            "learned_rates_per_hour": {
+                "idle_low_signal": round(est.rates[0], 3),
+                "idle_high_signal": round(est.rates[1], 3),
+                "tracking_extra": round(est.rates[2], 3),
+                "find_my_dog_extra": round(est.rates[3], 3),
+                "charging": round(est.r_charge, 3),
+            },
+            "current_discharge_rate_per_hour": snapshot["rate_now"],
+            "current_charge_rate_per_hour": round(est.r_charge, 2),
+            "tracking_load": snapshot["load"],
+            "find_my_dog": snapshot["find"],
+            "signal_strength": snapshot["signal"],
+            "charging": snapshot["charging"],
+            "observations": snapshot["observations"],
+            "shutdown_samples": snapshot["shutdown_samples"],
+            "last_anchor": (
+                self.last_anchor.isoformat() if self.last_anchor else None
+            ),
+        }
+        if pct is not None:
+            if est.is_charging():
+                attrs["time_to_full_hours"] = round(
+                    est.time_to_full_hours() or 0.0, 2
+                )
+            else:
+                rate = est.discharge_rate()
+                attrs["time_to_empty_hours_at_current_rate"] = round(
+                    (est.s or 0.0) / rate, 2
+                )
+        return attrs
