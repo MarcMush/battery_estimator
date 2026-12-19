@@ -553,6 +553,11 @@ class BatteryEstimatorController:
         return self.estimator.raw_max + self.estimator.top_reserve
 
     @property
+    def discharge_rate(self) -> float:
+        """Current predicted discharge rate in percent points per hour."""
+        return self.estimator.discharge_rate()
+
+    @property
     def attributes(self) -> dict[str, Any]:
         est = self.estimator
         snapshot = est.snapshot()

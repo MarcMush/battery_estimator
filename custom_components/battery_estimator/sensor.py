@@ -33,6 +33,7 @@ async def async_setup_entry(
             BatteryEstimatorSensor(controller, device_info),
             BatteryEstimatorMinSensor(controller, device_info),
             BatteryEstimatorMaxSensor(controller, device_info),
+            BatteryEstimatorDischargeRateSensor(controller, device_info),
         ]
     )
 
@@ -184,3 +185,31 @@ class BatteryEstimatorMaxSensor(_BatteryEstimatorLimitSensor):
     @property
     def native_value(self) -> float | None:
         return round(self._controller.max_level, 2)
+
+
+class BatteryEstimatorDischargeRateSensor(_BatteryEstimateEntity):
+    """Current estimated discharge rate in percent points per hour."""
+
+    _attr_state_class = SensorStateClass.MEASUREMENT
+    _attr_native_unit_of_measurement = "%/h"
+    _attr_suggested_display_precision = 2
+
+    def __init__(
+        self,
+        controller: BatteryEstimatorController,
+        device_info: DeviceInfo,
+    ) -> None:
+        super().__init__(
+            controller,
+            device_info,
+            name="Estimated battery discharge rate",
+            unique_suffix="_discharge_rate",
+        )
+
+    @property
+    def available(self) -> bool:
+        return self._controller.available
+
+    @property
+    def native_value(self) -> float | None:
+        return round(self._controller.discharge_rate, 2)

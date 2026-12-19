@@ -528,6 +528,7 @@ class FakeController:
         self.charging = False
         self.min_level = 17.35
         self.max_level = 104.49
+        self.discharge_rate = 0.82
         self.attributes = {"raw_level": 70.0}
         self.listeners = []
 
@@ -610,7 +611,31 @@ class SensorTests(unittest.TestCase):
         self.assertEqual(minimum.native_value, 16.0)
         self.assertEqual(maximum.native_value, 105.0)
 
-    def test_setup_adds_all_three_sensors(self) -> None:
+    def test_discharge_rate_sensor(self) -> None:
+        hass = FakeHass(make_registry())
+        controller = FakeController()
+        device_info = sensor_module._device_info(
+            hass, types.SimpleNamespace(entry_id="entry1", title="Kafi"), controller
+        )
+        entity = sensor_module.BatteryEstimatorDischargeRateSensor(
+            controller, device_info
+        )
+        self.assertEqual(
+            entity.unique_id, f"{BATTERY}_battery_estimate_discharge_rate"
+        )
+        self.assertEqual(entity.native_value, 0.82)
+        self.assertEqual(entity._attr_native_unit_of_measurement, "%/h")
+        self.assertTrue(entity.available)
+
+        asyncio.run(entity.async_added_to_hass())
+        controller.discharge_rate = 7.5
+        controller.listeners[-1]()
+        self.assertEqual(entity.writes, 1)
+        self.assertEqual(entity.native_value, 7.5)
+        controller.available = False
+        self.assertFalse(entity.available)
+
+    def test_setup_adds_all_four_sensors(self) -> None:
         hass = FakeHass(make_registry())
         controller = FakeController()
         hass.data = {"battery_estimator": {"entry1": controller}}
@@ -628,6 +653,7 @@ class SensorTests(unittest.TestCase):
                 sensor_module.BatteryEstimatorSensor,
                 sensor_module.BatteryEstimatorMinSensor,
                 sensor_module.BatteryEstimatorMaxSensor,
+                sensor_module.BatteryEstimatorDischargeRateSensor,
             ],
         )
 

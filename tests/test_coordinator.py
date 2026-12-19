@@ -349,6 +349,7 @@ class ControllerTests(unittest.TestCase):
 
         self.assertEqual(controller.estimator.influence_values[CADENCE], 1.0)
         urgent_rate = controller.estimator.discharge_rate()
+        self.assertEqual(controller.discharge_rate, urgent_rate)
         fire(hass, CADENCE, "Economy", NOW + timedelta(minutes=1))
         self.assertEqual(controller.estimator.influence_values[CADENCE], 0.0)
         economy_rate = controller.estimator.discharge_rate()

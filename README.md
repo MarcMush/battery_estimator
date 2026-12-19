@@ -33,13 +33,14 @@ A generic Home Assistant custom integration that corrects a coarse, load-depende
 
 ## Result
 
-Three sensors appear, attached to the tracker device:
+Four sensors appear, attached to the tracker device:
 
 - `sensor.estimated_battery`: corrected battery percent, `0` to `100` (one decimal).
   - Attribute `extended_percent`: percent of the raw span. It goes above `100` while charging past raw 100%, up to `max_extended_percent`.
   - Other attributes show the raw level, learned `min_raw`, learned max raw level, top reserve, post-100 charge time, learned base rate, learned extra rate for each selected sensor, current value of each influence (0 to 1), current discharge and charge rates, `charge_speed_factor`, and time to empty/full.
 - `sensor.estimated_battery_minimum`: raw battery level that means empty (`min_raw`), in percent. It is learned from shutdowns.
 - `sensor.estimated_battery_maximum`: raw-equivalent battery level when truly full (`100 + top reserve`), in percent. It can be above `100` because charging continues past raw 100%.
+- `sensor.estimated_battery_discharge_rate`: current estimated discharge rate in `%/h`. It includes the base rate plus the extra rate for each active influence at its current value.
 
 ## Options
 
