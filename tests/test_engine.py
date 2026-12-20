@@ -84,7 +84,28 @@ class EstimatorTests(unittest.TestCase):
             estimator.signed_rate(), 20.0 * 100.0 / capacity, places=6
         )
 
-    def test_signed_rate_uses_post100_topoff_rate(self) -> None:
+    def test_unadjusted_percent_reaches_max_when_charging_past_100(self) -> None:
+        estimator = self.make_estimator(
+            min_raw=20.0,
+            top_reserve=4.5,
+            charge=20.0,
+            influences=(),
+        )
+        now = T0 + timedelta(minutes=1)
+        estimator.set_charging(True, now)
+        now += timedelta(hours=1)
+        estimator.set_raw(100.0, now)
+        self.assertAlmostEqual(estimator.unadjusted_percent(), 100.0, places=6)
+        # The hidden top reserve fills at the same 20 raw points per hour.
+        estimator.tick(now + timedelta(minutes=6))
+        self.assertAlmostEqual(estimator.unadjusted_percent(), 102.0, places=6)
+        estimator.tick(now + timedelta(hours=2))
+        self.assertAlmostEqual(estimator.unadjusted_percent(), 104.5, places=6)
+        self.assertAlmostEqual(estimator.percent(), 100.0, places=6)
+        estimator.tick(now + timedelta(hours=3))
+        self.assertAlmostEqual(estimator.unadjusted_percent(), 104.5, places=6)
+
+    def test_signed_rate_uses_charge_rate_after_raw_full(self) -> None:
         estimator = self.make_estimator(
             min_raw=20.0,
             top_reserve=5.0,
@@ -95,9 +116,9 @@ class EstimatorTests(unittest.TestCase):
         estimator.set_charging(True, now)
         estimator.set_raw(100.0, now + timedelta(minutes=1))
         self.assertAlmostEqual(
-            estimator.signed_rate(), 5.0 / 5.0 * 100.0 / 85.0, places=6
+            estimator.signed_rate(), 20.0 * 100.0 / 85.0, places=6
         )
-        estimator.tick(now + timedelta(hours=5, minutes=1))
+        estimator.tick(now + timedelta(minutes=16))
         self.assertAlmostEqual(estimator.signed_rate(), 0.0, places=6)
 
     def test_new_reading_is_taken_as_truth(self) -> None:
@@ -168,8 +189,8 @@ class EstimatorTests(unittest.TestCase):
         self.assertGreater(estimator.percent(), 90.0)
         self.assertAlmostEqual(estimator.extended_percent(), 100.0, places=6)
 
-        # Six more hours of charging past raw 100 keep raising both values
-        # until the learned post-100 charge time is reached.
+        # Charging past raw 100 keeps raising both values at the same charge
+        # rate until the learned top reserve is full.
         before = estimator.percent()
         for _ in range(12):
             now += timedelta(minutes=30)
@@ -223,27 +244,21 @@ class EstimatorTests(unittest.TestCase):
         self.assertAlmostEqual(normal.session_charge_factor, 1.0, delta=0.05)
         self.assertAlmostEqual(slow.session_charge_factor, 0.5, delta=0.05)
 
-        # Two hours of top-off: the slow session has made less progress.
+        # After 0.5 hours of top-off, the normal session has filled the
+        # 10-point reserve, but the slow session has filled only half.
         for est, now in ((normal, normal_now), (slow, slow_now)):
-            est.set_raw(100.0, now + timedelta(hours=2))
-            est.tick(now + timedelta(hours=2))
-        self.assertLess(slow.percent(), normal.percent())
-        self.assertLess(normal.percent(), 100.0)
-        # Remaining time uses the slow-session factor too.
-        self.assertAlmostEqual(normal.time_to_full_hours(), 2.0, delta=0.1)
-        self.assertAlmostEqual(slow.time_to_full_hours(), 6.0, delta=0.2)
-
-        # Four hours: normal reaches full, slow is still filling the reserve.
-        for est, now in ((normal, normal_now), (slow, slow_now)):
-            est.set_raw(100.0, now + timedelta(hours=4))
-            est.tick(now + timedelta(hours=4))
+            est.set_raw(100.0, now + timedelta(hours=0.5))
+            est.tick(now + timedelta(hours=0.5))
         self.assertAlmostEqual(normal.percent(), 100.0, delta=0.1)
-        self.assertLess(slow.percent(), 99.0)
+        self.assertLess(slow.percent(), normal.percent())
+        self.assertAlmostEqual(normal.time_to_full_hours(), 0.0, delta=0.01)
+        self.assertAlmostEqual(slow.time_to_full_hours(), 0.5, delta=0.05)
 
-        # Eight hours: the slow session finally reaches full.
-        slow.set_raw(100.0, slow_now + timedelta(hours=8))
-        slow.tick(slow_now + timedelta(hours=8))
+        # The slow session keeps its measured rate until the reserve is full.
+        slow.set_raw(100.0, slow_now + timedelta(hours=1.0))
+        slow.tick(slow_now + timedelta(hours=1.0))
         self.assertAlmostEqual(slow.percent(), 100.0, delta=0.1)
+        self.assertAlmostEqual(slow.time_to_full_hours(), 0.0, delta=0.01)
 
     def test_no_charging_sensor_infers_and_clears_post100_state(self) -> None:
         estimator = BatteryEstimator(

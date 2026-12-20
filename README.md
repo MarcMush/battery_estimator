@@ -7,8 +7,8 @@ A generic Home Assistant custom integration that corrects a coarse, load-depende
 - **New readings are truth.** When the tracker reports a new battery level, the estimate snaps to that level (calibrated).
 - **Smooth between readings.** Between reports, the estimate moves at a learned rate. The rate is a base idle rate plus one learned extra rate for each selected discharge sensor. For a PitPat tracker, the defaults are tracking status, phone home cadence and signal strength, so fast drain while tracking, different phone home cadence and stronger signal are visible.
 - **Flexible inputs.** At setup, choose the charging sensor and any number of sensors that affect battery drain. Select as many or as few as you want, including none. Calibration still uses the battery sensor and the learned empty and full points.
-- **Charges past raw 100%.** When raw 100% is reached while charging, the estimate keeps rising toward 100% while the charger tops up the hidden reserve.
-- **Handles slow charge sessions.** It measures the charge speed below raw 100% in the current session. If that session is slower than usual (for example a misaligned wireless charger), the post-100 top-off is stretched by the same factor. The learned typical top-off time is stored in normal-speed hours.
+- **Charges past raw 100%.** When raw 100% is reached while charging, the estimate keeps rising at the same rate as before raw 100% while the hidden reserve fills, then stops at the learned maximum.
+- **Handles slow charge sessions.** It measures the charge speed below raw 100% in the current session. If that session is slower than usual (for example a misaligned wireless charger), the estimate keeps rising at that same slower rate after raw 100% too.
 - **Learns the real empty and full points.**
   - Empty: the raw level when the device shuts down (raw 0) becomes `min_raw`.
   - Full: the extra charge time after raw 100% and the energy used after unplugging at raw 100% become the top reserve and post-100 charge time.
@@ -36,10 +36,10 @@ A generic Home Assistant custom integration that corrects a coarse, load-depende
 Five sensors appear, attached to the tracker device:
 
 - `sensor.estimated_battery`: corrected battery percent, `0` to `100` (one decimal). It uses the learned minimum and maximum, so raw `min_raw` maps to `0%` and raw `100 + top reserve` maps to `100%`.
-  - Attribute `unadjusted_percent`: the smoothed estimate on the raw `0` to `100` scale, without min/max correction.
+  - Attribute `unadjusted_percent`: the smoothed raw-equivalent estimate, from `min_raw` up to `100 + top reserve`, without min/max correction.
   - Attribute `extended_percent`: percent of the raw span. It goes above `100` while charging past raw 100%, up to `max_extended_percent`.
   - Other attributes show the raw level, learned `min_raw`, learned max raw level, top reserve, post-100 charge time, learned base rate, learned extra rate for each selected sensor, current value of each influence (0 to 1), signed `current_rate_per_hour`, raw discharge and charge rates, `charge_speed_factor`, and time to empty/full.
-- `sensor.estimated_battery_unadjusted`: the same smoothed estimate on the raw `0` to `100` scale, without applying the learned min/max correction.
+- `sensor.estimated_battery_unadjusted`: the same smoothed raw-equivalent estimate, without applying the learned min/max correction. It can go above `100` while charging past raw 100%, up to `100 + top reserve`.
 - `sensor.estimated_battery_minimum`: raw battery level that means empty (`min_raw`), in percent. It is learned from shutdowns.
 - `sensor.estimated_battery_maximum`: raw-equivalent battery level when truly full (`100 + top reserve`), in percent. It can be above `100` because charging continues past raw 100%.
 - `sensor.estimated_battery_rate`: signed rate of the corrected battery estimate in `%/h`. Negative while discharging, positive while charging, and `0` when charging is complete. It uses the corrected percent scale and the active discharge sensors.

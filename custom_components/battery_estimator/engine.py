@@ -106,6 +106,10 @@ class BatteryEstimator:
         # Current charging session speed relative to the typical charge rate.
         # 1.0 = typical, 0.5 = half speed (for example poor wireless alignment).
         self.session_charge_factor = 1.0
+        # Measured speed of the current charging session, in raw points per
+        # hour. It is kept for the post-100 top-off so the estimate keeps the
+        # same rate as before raw 100%.
+        self.session_charge_rate: float | None = None
 
     # ------------------------------------------------------------------
     # Read-only properties / helpers
@@ -137,10 +141,11 @@ class BatteryEstimator:
         return clamp(100.0 * self.s / self.capacity, 0.0, 100.0)
 
     def unadjusted_percent(self) -> float | None:
-        """Estimated level on the raw 0..100 scale, without min/max correction."""
+        """Estimated raw-equivalent level, up to 100% plus the top reserve."""
         if self.s is None:
             return None
-        return clamp(self.s + self.min_raw, 0.0, 100.0)
+        max_raw = self.raw_max + max(0.0, self.top_reserve)
+        return clamp(self.s + self.min_raw, 0.0, max_raw)
 
     def extended_percent(self) -> float | None:
         """Raw-equivalent SOC; can exceed 100% while charging past raw 100%."""
@@ -148,17 +153,21 @@ class BatteryEstimator:
             return None
         return 100.0 * self.s / self.base_span
 
+    def _post100_charge_rate(self) -> float:
+        """Charge rate in raw points per hour for the post-100 top-off."""
+        if self.session_charge_rate is not None:
+            return self.session_charge_rate
+        return self.r_charge
+
     def time_to_full_hours(self) -> float | None:
         """Estimated charging time left at the current charging speed."""
         if self.s is None or not self.is_charging():
             return None
-        if self.at_raw_full():
-            if self.top_reserve <= 0.0:
-                return 0.0
-            factor = max(self.session_charge_factor, 0.4)
-            effective_elapsed = self.post100_elapsed * factor
-            return max(0.0, self.post100_hours - effective_elapsed) / factor
-        return max(0.0, (self.capacity - self.s) / max(self.r_charge, 0.1))
+        if self.at_raw_full() and self.post100_started:
+            rate = self._post100_charge_rate()
+        else:
+            rate = self.r_charge
+        return max(0.0, (self.capacity - self.s) / max(rate, 0.1))
 
     def discharge_rate(self) -> float:
         """Return predicted raw-gauge discharge rate in points per hour."""
@@ -179,15 +188,10 @@ class BatteryEstimator:
         scale = 100.0 / self.capacity
         if not self.is_charging():
             return -self.discharge_rate() * scale
-        if self.at_raw_full() and self.post100_started:
-            factor = self.session_charge_factor
-            elapsed = self.post100_elapsed * factor
-            if self.top_reserve <= 0.0 or elapsed >= self.post100_hours:
-                return 0.0
-            raw_rate = self.top_reserve * factor / max(self.post100_hours, 0.1)
-            return raw_rate * scale
-        if self.at_raw_full() and self.s >= self.base_span:
+        if self.s >= self.capacity:
             return 0.0
+        if self.at_raw_full() and self.post100_started:
+            return self._post100_charge_rate() * scale
         return self.r_charge * scale
 
     def rate_feature(self, hours: float) -> list[float]:
@@ -346,6 +350,7 @@ class BatteryEstimator:
         self.pending_valid = False
         self._clear_charge_session()
         self.session_charge_factor = 1.0
+        self.session_charge_rate = None
 
     # ------------------------------------------------------------------
     # Time advance / prediction
@@ -381,16 +386,12 @@ class BatteryEstimator:
             if self.at_raw_full() and self.post100_started:
                 self.post100_elapsed += hours
                 self.post100_last_on = now
-                # A slow charging session (for example a misaligned wireless
-                # charger) fills the hidden top reserve more slowly.
-                effective_elapsed = (
-                    self.post100_elapsed * self.session_charge_factor
-                )
-                extra = self.top_reserve * min(
-                    1.0, effective_elapsed / max(self.post100_hours, 0.1)
-                )
+                # Keep the same charge rate as before raw 100% while the
+                # hidden top reserve fills, capped at the learned maximum.
                 self.s = clamp(
-                    self.base_span + extra, self.base_span, self.capacity
+                    self.s + self._post100_charge_rate() * hours,
+                    self.base_span,
+                    self.capacity,
                 )
             else:
                 self.s = clamp(
@@ -431,6 +432,7 @@ class BatteryEstimator:
             if not self.post100_started:
                 self._start_post100(now)
                 self.session_charge_factor = 1.0
+                self.session_charge_rate = None
             self.post100_last_on = now
         else:
             self._clear_post100()
@@ -455,6 +457,7 @@ class BatteryEstimator:
         self.session_start_raw = raw
         self.session_start_time = now
         self.session_charge_factor = 1.0
+        self.session_charge_rate = None
 
     def _clear_charge_session(self) -> None:
         self.session_start_raw = None
@@ -475,12 +478,14 @@ class BatteryEstimator:
         if hours < 0.25 or gain < 3.0:
             if reached_full:
                 self.session_charge_factor = 1.0
+                self.session_charge_rate = None
             return
         rate = clamp(gain / hours, 1.0, 100.0)
         if reached_full:
             self.session_charge_factor = clamp(
                 rate / max(self.r_charge, 1.0), 0.4, 1.6
             )
+            self.session_charge_rate = rate
         self.r_charge = clamp(0.7 * self.r_charge + 0.3 * rate, 1.0, 100.0)
 
     def _start_post100(self, now: datetime) -> None:
@@ -499,6 +504,7 @@ class BatteryEstimator:
         self.post100_last_on = None
         self.plateau_candidate = False
         self.plateau_energy = 0.0
+        self.session_charge_rate = None
 
     def set_influence(self, key: str, value: float, now: datetime) -> None:
         """Set one configured discharge influence to 0..1."""
