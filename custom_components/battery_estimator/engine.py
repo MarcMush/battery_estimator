@@ -136,6 +136,12 @@ class BatteryEstimator:
             return None
         return clamp(100.0 * self.s / self.capacity, 0.0, 100.0)
 
+    def unadjusted_percent(self) -> float | None:
+        """Estimated level on the raw 0..100 scale, without min/max correction."""
+        if self.s is None:
+            return None
+        return clamp(self.s + self.min_raw, 0.0, 100.0)
+
     def extended_percent(self) -> float | None:
         """Raw-equivalent SOC; can exceed 100% while charging past raw 100%."""
         if self.s is None:
@@ -155,13 +161,34 @@ class BatteryEstimator:
         return max(0.0, (self.capacity - self.s) / max(self.r_charge, 0.1))
 
     def discharge_rate(self) -> float:
-        """Return predicted discharge rate in percent points per hour."""
+        """Return predicted raw-gauge discharge rate in points per hour."""
         total = self.base_rate
         for key in self.influences:
             total += self.influence_rates[key] * clamp(
                 self.influence_values.get(key, 0.0), 0.0, 1.0
             )
         return max(0.02, total)
+
+    def signed_rate(self) -> float | None:
+        """Return corrected battery change in percent points per hour.
+
+        Positive while charging and negative while discharging.
+        """
+        if self.s is None:
+            return None
+        scale = 100.0 / self.capacity
+        if not self.is_charging():
+            return -self.discharge_rate() * scale
+        if self.at_raw_full() and self.post100_started:
+            factor = self.session_charge_factor
+            elapsed = self.post100_elapsed * factor
+            if self.top_reserve <= 0.0 or elapsed >= self.post100_hours:
+                return 0.0
+            raw_rate = self.top_reserve * factor / max(self.post100_hours, 0.1)
+            return raw_rate * scale
+        if self.at_raw_full() and self.s >= self.base_span:
+            return 0.0
+        return self.r_charge * scale
 
     def rate_feature(self, hours: float) -> list[float]:
         """Exposure vector for a time slice of length ``hours``."""
@@ -173,9 +200,14 @@ class BatteryEstimator:
     def snapshot(self) -> dict:
         """Small diagnostic dictionary for sensors and logs."""
         pct = self.percent()
+        unadjusted = self.unadjusted_percent()
         ext = self.extended_percent()
+        signed_rate = self.signed_rate()
         return {
             "percent": round(pct, 2) if pct is not None else None,
+            "unadjusted_percent": (
+                round(unadjusted, 2) if unadjusted is not None else None
+            ),
             "extended_percent": round(ext, 2) if ext is not None else None,
             "raw": self.raw,
             "min_raw": round(self.min_raw, 2),
@@ -195,6 +227,9 @@ class BatteryEstimator:
             "step": round(self.step, 4),
             "charging": self.is_charging(),
             "rate_now": round(self.discharge_rate(), 3),
+            "signed_rate": (
+                round(signed_rate, 3) if signed_rate is not None else None
+            ),
             "observations": len(self.observations),
             "shutdown_samples": len(self.shutdowns),
         }

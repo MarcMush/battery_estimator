@@ -33,14 +33,16 @@ A generic Home Assistant custom integration that corrects a coarse, load-depende
 
 ## Result
 
-Four sensors appear, attached to the tracker device:
+Five sensors appear, attached to the tracker device:
 
-- `sensor.estimated_battery`: corrected battery percent, `0` to `100` (one decimal).
+- `sensor.estimated_battery`: corrected battery percent, `0` to `100` (one decimal). It uses the learned minimum and maximum, so raw `min_raw` maps to `0%` and raw `100 + top reserve` maps to `100%`.
+  - Attribute `unadjusted_percent`: the smoothed estimate on the raw `0` to `100` scale, without min/max correction.
   - Attribute `extended_percent`: percent of the raw span. It goes above `100` while charging past raw 100%, up to `max_extended_percent`.
-  - Other attributes show the raw level, learned `min_raw`, learned max raw level, top reserve, post-100 charge time, learned base rate, learned extra rate for each selected sensor, current value of each influence (0 to 1), current discharge and charge rates, `charge_speed_factor`, and time to empty/full.
+  - Other attributes show the raw level, learned `min_raw`, learned max raw level, top reserve, post-100 charge time, learned base rate, learned extra rate for each selected sensor, current value of each influence (0 to 1), signed `current_rate_per_hour`, raw discharge and charge rates, `charge_speed_factor`, and time to empty/full.
+- `sensor.estimated_battery_unadjusted`: the same smoothed estimate on the raw `0` to `100` scale, without applying the learned min/max correction.
 - `sensor.estimated_battery_minimum`: raw battery level that means empty (`min_raw`), in percent. It is learned from shutdowns.
 - `sensor.estimated_battery_maximum`: raw-equivalent battery level when truly full (`100 + top reserve`), in percent. It can be above `100` because charging continues past raw 100%.
-- `sensor.estimated_battery_discharge_rate`: current estimated discharge rate in `%/h`. It includes the base rate plus the extra rate for each active influence at its current value.
+- `sensor.estimated_battery_rate`: signed rate of the corrected battery estimate in `%/h`. Negative while discharging, positive while charging, and `0` when charging is complete. It uses the corrected percent scale and the active discharge sensors.
 
 ## Options
 

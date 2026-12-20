@@ -31,9 +31,10 @@ async def async_setup_entry(
     async_add_entities(
         [
             BatteryEstimatorSensor(controller, device_info),
+            BatteryEstimatorUnadjustedSensor(controller, device_info),
             BatteryEstimatorMinSensor(controller, device_info),
             BatteryEstimatorMaxSensor(controller, device_info),
-            BatteryEstimatorDischargeRateSensor(controller, device_info),
+            BatteryEstimatorRateSensor(controller, device_info),
         ]
     )
 
@@ -92,6 +93,20 @@ class _BatteryEstimateEntity(SensorEntity):
         )
 
 
+def _battery_icon(percent: float | None, charging: bool) -> str:
+    """Return a battery icon for a percentage and charging state."""
+    if charging:
+        return "mdi:battery-charging"
+    if percent is None:
+        return "mdi:battery-unknown"
+    if percent >= 95:
+        return "mdi:battery"
+    if percent < 10:
+        return "mdi:battery-outline"
+    bucket = int(percent // 10) * 10
+    return f"mdi:battery-{max(10, min(90, bucket))}"
+
+
 class BatteryEstimatorSensor(_BatteryEstimateEntity):
     """Corrected battery percentage."""
 
@@ -122,21 +137,47 @@ class BatteryEstimatorSensor(_BatteryEstimateEntity):
 
     @property
     def icon(self) -> str:
-        if self._controller.charging:
-            return "mdi:battery-charging"
-        percent = self._controller.percent
-        if percent is None:
-            return "mdi:battery-unknown"
-        if percent >= 95:
-            return "mdi:battery"
-        if percent < 10:
-            return "mdi:battery-outline"
-        bucket = int(percent // 10) * 10
-        return f"mdi:battery-{max(10, min(90, bucket))}"
+        return _battery_icon(self._controller.percent, self._controller.charging)
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
         return self._controller.attributes
+
+
+class BatteryEstimatorUnadjustedSensor(_BatteryEstimateEntity):
+    """Estimated battery on the raw 0..100 scale, without min/max correction."""
+
+    _attr_device_class = SensorDeviceClass.BATTERY
+    _attr_state_class = SensorStateClass.MEASUREMENT
+    _attr_native_unit_of_measurement = PERCENTAGE
+    _attr_suggested_display_precision = 1
+
+    def __init__(
+        self,
+        controller: BatteryEstimatorController,
+        device_info: DeviceInfo,
+    ) -> None:
+        super().__init__(
+            controller,
+            device_info,
+            name="Estimated battery unadjusted",
+            unique_suffix="_unadjusted",
+        )
+
+    @property
+    def available(self) -> bool:
+        return self._controller.available
+
+    @property
+    def native_value(self) -> float | None:
+        percent = self._controller.unadjusted_percent
+        return round(percent, 1) if percent is not None else None
+
+    @property
+    def icon(self) -> str:
+        return _battery_icon(
+            self._controller.unadjusted_percent, self._controller.charging
+        )
 
 
 class _BatteryEstimatorLimitSensor(_BatteryEstimateEntity):
@@ -187,8 +228,8 @@ class BatteryEstimatorMaxSensor(_BatteryEstimatorLimitSensor):
         return round(self._controller.max_level, 2)
 
 
-class BatteryEstimatorDischargeRateSensor(_BatteryEstimateEntity):
-    """Current estimated discharge rate in percent points per hour."""
+class BatteryEstimatorRateSensor(_BatteryEstimateEntity):
+    """Signed estimated battery rate in percent points per hour."""
 
     _attr_state_class = SensorStateClass.MEASUREMENT
     _attr_native_unit_of_measurement = "%/h"
@@ -202,7 +243,8 @@ class BatteryEstimatorDischargeRateSensor(_BatteryEstimateEntity):
         super().__init__(
             controller,
             device_info,
-            name="Estimated battery discharge rate",
+            name="Estimated battery rate",
+            # Keep the old unique suffix to preserve existing entity history.
             unique_suffix="_discharge_rate",
         )
 
@@ -212,4 +254,5 @@ class BatteryEstimatorDischargeRateSensor(_BatteryEstimateEntity):
 
     @property
     def native_value(self) -> float | None:
-        return round(self._controller.discharge_rate, 2)
+        rate = self._controller.rate
+        return round(rate, 2) if rate is not None else None

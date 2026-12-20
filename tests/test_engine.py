@@ -48,6 +48,58 @@ class EstimatorTests(unittest.TestCase):
         self.assertLess(idle_drop, 0.5)
         self.assertGreater(active_drop, 2.0)
 
+    def test_unadjusted_and_corrected_percent(self) -> None:
+        estimator = self.make_estimator(min_raw=20.0, top_reserve=5.0)
+        # raw=80 gives s=60, capacity=85.
+        self.assertAlmostEqual(estimator.unadjusted_percent(), 80.0, places=6)
+        self.assertAlmostEqual(estimator.percent(), 60.0 / 85.0 * 100.0, places=6)
+        estimator.tick(T0 + timedelta(hours=2))
+        expected_raw = 80.0 - estimator.discharge_rate() * 2.0
+        self.assertAlmostEqual(
+            estimator.unadjusted_percent(), expected_raw, places=6
+        )
+        self.assertAlmostEqual(
+            estimator.percent(),
+            (expected_raw - 20.0) / 85.0 * 100.0,
+            places=6,
+        )
+
+        empty = BatteryEstimator(min_raw=20.0)
+        self.assertIsNone(empty.unadjusted_percent())
+        self.assertIsNone(empty.signed_rate())
+
+    def test_signed_rate_is_negative_discharging_positive_charging(self) -> None:
+        estimator = self.make_estimator()
+        capacity = estimator.capacity
+        self.assertAlmostEqual(
+            estimator.signed_rate(), -0.5 * 100.0 / capacity, places=6
+        )
+        estimator.set_influence("tracking", 1.0, T0)
+        self.assertAlmostEqual(
+            estimator.signed_rate(), -7.0 * 100.0 / capacity, places=6
+        )
+        now = T0 + timedelta(minutes=1)
+        estimator.set_charging(True, now)
+        self.assertAlmostEqual(
+            estimator.signed_rate(), 20.0 * 100.0 / capacity, places=6
+        )
+
+    def test_signed_rate_uses_post100_topoff_rate(self) -> None:
+        estimator = self.make_estimator(
+            min_raw=20.0,
+            top_reserve=5.0,
+            post100_hours=5.0,
+            influences=(),
+        )
+        now = T0 + timedelta(minutes=1)
+        estimator.set_charging(True, now)
+        estimator.set_raw(100.0, now + timedelta(minutes=1))
+        self.assertAlmostEqual(
+            estimator.signed_rate(), 5.0 / 5.0 * 100.0 / 85.0, places=6
+        )
+        estimator.tick(now + timedelta(hours=5, minutes=1))
+        self.assertAlmostEqual(estimator.signed_rate(), 0.0, places=6)
+
     def test_new_reading_is_taken_as_truth(self) -> None:
         estimator = self.make_estimator()
         estimator.set_influence("tracking", 1.0, T0)

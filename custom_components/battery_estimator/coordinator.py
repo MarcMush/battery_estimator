@@ -613,7 +613,7 @@ class BatteryEstimatorController:
                         )
                 cursor = window_end
         else:
-            _LOGGER.warning(
+            _LOGGER.debug(
                 "recorder.get_history action is not available; using "
                 "direct Recorder history"
             )
@@ -726,6 +726,10 @@ class BatteryEstimatorController:
         return self.estimator.percent()
 
     @property
+    def unadjusted_percent(self) -> float | None:
+        return self.estimator.unadjusted_percent()
+
+    @property
     def charging(self) -> bool:
         return self.estimator.is_charging()
 
@@ -741,8 +745,13 @@ class BatteryEstimatorController:
 
     @property
     def discharge_rate(self) -> float:
-        """Current predicted discharge rate in percent points per hour."""
+        """Current predicted raw-gauge discharge rate in points per hour."""
         return self.estimator.discharge_rate()
+
+    @property
+    def rate(self) -> float | None:
+        """Signed corrected battery rate in percent points per hour."""
+        return self.estimator.signed_rate()
 
     @property
     def attributes(self) -> dict[str, Any]:
@@ -753,6 +762,7 @@ class BatteryEstimatorController:
         max_extended = round(100.0 * est.capacity / est.base_span, 1)
         attrs: dict[str, Any] = {
             "raw_level": round(est.raw, 2) if est.raw is not None else None,
+            "unadjusted_percent": snapshot["unadjusted_percent"],
             "extended_percent": ext,
             "learned_min_raw_level": round(est.min_raw, 2),
             "learned_max_raw_level": round(est.raw_max + est.top_reserve, 2),
@@ -773,6 +783,7 @@ class BatteryEstimatorController:
                 entity: round(est.influence_values[entity], 2)
                 for entity in est.influences
             },
+            "current_rate_per_hour": snapshot["signed_rate"],
             "current_discharge_rate_per_hour": snapshot["rate_now"],
             "current_charge_rate_per_hour": round(est.r_charge, 2),
             "charging": snapshot["charging"],

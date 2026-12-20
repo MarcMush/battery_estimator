@@ -320,20 +320,25 @@ class ControllerTests(unittest.TestCase):
         attrs = controller.attributes
         for key in (
             "raw_level",
+            "unadjusted_percent",
             "extended_percent",
             "learned_min_raw_level",
             "learned_top_reserve",
             "learned_base_rate_per_hour",
             "learned_influence_rates_per_hour",
             "influence_values",
+            "current_rate_per_hour",
             "current_discharge_rate_per_hour",
             "time_to_empty_hours_at_current_rate",
             "charging",
         ):
             self.assertIn(key, attrs)
         self.assertEqual(attrs["raw_level"], 65.0)
+        self.assertEqual(attrs["unadjusted_percent"], 65.0)
         self.assertEqual(attrs["influence_values"][STATUS], 1.0)
         self.assertGreater(attrs["current_discharge_rate_per_hour"], 5.0)
+        self.assertLess(attrs["current_rate_per_hour"], -5.0)
+        self.assertLess(controller.rate, 0.0)
 
     def test_cadence_and_charging_attributes(self) -> None:
         hass = make_hass(status="Not tracking", cadence="Urgent")
@@ -362,8 +367,10 @@ class ControllerTests(unittest.TestCase):
 
         fire(hass, CHARGING, "on", NOW + timedelta(minutes=4))
         self.assertTrue(controller.charging)
+        self.assertGreater(controller.rate, 0.0)
         attrs = controller.attributes
         self.assertTrue(attrs["charging"])
+        self.assertGreater(attrs["current_rate_per_hour"], 0.0)
         self.assertIn("time_to_full_hours", attrs)
 
         # Charging past raw 100 raises the extended value above 100.
@@ -399,6 +406,8 @@ class ControllerTests(unittest.TestCase):
         self.assertEqual(controller2.estimator.min_raw, 17.35)
         expected = (25.0 - 17.35) / (100.0 - 17.35) * 100.0
         self.assertAlmostEqual(controller2.percent, expected, places=6)
+        self.assertAlmostEqual(controller2.unadjusted_percent, 25.0, places=6)
+        self.assertLess(controller2.rate, 0.0)
         self.assertEqual(controller2.estimator.influence_values[STATUS], 1.0)
 
     def test_no_influencing_sensors_is_allowed(self) -> None:
